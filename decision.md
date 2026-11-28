@@ -371,3 +371,65 @@ Picking providers from TTS audio alone would be a mistake.
 ## D31. Customer speech is untrusted input in the dashboard
 
 Transcripts, summaries and quotes come from customers (via STT) or from an LLM reading them. Rendered as raw HTML, a customer saying something that STT writes down as `<script>` would run in a support agent's browser. Jinja2 autoescaping is on for all templates, and tooltip text is set with `textContent`. `test_customer_speech_is_escaped` saves a call whose transcript, summary, quote and suggestions all contain `<script>` and `<img onerror>` payloads, and asserts that both pages render them escaped.
+
+---
+
+## D32. Gemini as a switchable LLM provider (decided by Ronit)
+
+**Decided by:** Ronit, 2026-11-28. This is the first decision made by the project owner; D1–D31 were made by Claude.
+
+**Context:** the only LLM key available is Gemini (Google AI Studio), not Anthropic. Sarvam keys are in place, so the stack is Sarvam STT + Gemini + Sarvam TTS.
+
+**Choices:**
+
+| Question | Options considered | Chosen |
+|---|---|---|
+| Replace Claude or keep both? | Replace (less code, one SDK) vs. switchable setting | **Switchable:** `LLM_PROVIDER=anthropic \| gemini`, the same pattern as STT/TTS (D14) |
+| Live model | `gemini-3.5-flash-lite` (fastest) · `gemini-3.6-flash` (Pipecat default) · `gemini-3.8-flash` (smartest Flash, slower first token) | **`gemini-3.5-flash-lite`**, because the customer waits in silence while it thinks (D3) |
+| Extraction model | `gemini-3.1-pro-preview` (strongest, preview) · `gemini-3.8-flash` · same as live | **`gemini-3.8-flash`**: strong, stable, cheaper than Pro; keeps D3's "stronger model offline" split |
+
+**How it's wired:**
+- `llm_provider.py` holds the provider switch and per-role default models. `LIVE_MODEL`, `EXTRACTION_MODEL` and `JUDGE_MODEL` still override.
+- Live call: Pipecat's `GoogleLLMService` with no explicit thinking config, so Pipecat sends the lowest level Google documents for the model (`minimal` on 3.5 Flash-Lite).
+- Text chat: `google-genai` directly. The model's turns are kept untouched in the history because Gemini needs its thought signatures back after a function call. The saved transcript uses the same OpenAI-style format as the voice bot, so `normalize.py` didn't change.
+- Extraction: `response_json_schema` from the same Pydantic `CallFeedback`, `thinking_level=medium`, then Pydantic validation and the same verbatim-quote check (D23). Safety-type finish reasons raise `ExtractionRefused`; the call is kept and marked for retry.
+
+**Tradeoffs / to validate:**
+- **D16 doesn't carry over automatically.** Haiku narrated tool decisions with thinking off; whether Flash-Lite at `minimal` does the same (says "I'll end the call now" aloud) is unknown. Check the first text-chat runs.
+- **Prompt caching (D16, D22):** the Anthropic caching setting does nothing on Gemini. Gemini's implicit caching may apply; not measured.
+- **Hinglish quality and the "1–2 sentences" rule** were tuned against Claude. Re-test both with Flash-Lite.
+- **Server-side fallback on refusal** is Anthropic-only. On Gemini a blocked extraction fails and waits for a retry.
+- **Two LLM SDKs** to keep working. The Anthropic path is untested without a key.
+
+---
+
+## D33. Fixing "follow the thread": measure first, then two prompt-only changes (decided by Ronit)
+
+**Decided by:** Ronit, 2026-11-28.
+
+**Problem:** in the first Gemini test call the customer said the motor was noisy, and the agent jumped to delivery. The prompt already had this exact rule, with this exact example. Flash-Lite at minimal thinking ignored it.
+
+**Options considered:** (A) measure first · (B) stop the delivery note pulling the agent off-topic · (C) restructure the prompt around the rule · (D) more thinking · (E) a bigger live model · (F) code-level steering with injected notes.
+**Chosen:** A, then B + C. Both are prompt-only and keep the Flash-Lite speed choice from D32. D and E stay in reserve; F was rejected because it moves toward the state machine D5 rejected.
+
+**What changed in `agent/prompts.py`:**
+- **B:** the delivery note is marked "background, not an agenda", to be raised only after the customer's own points are explored.
+- **C:** "follow their thread" moved to the top as the most important rule, with a worked Hinglish example using a *different* product (an iron with low steam). The topics became a background checklist rather than a numbered sequence.
+
+**How it was measured:** `evals/follow_thread.py`. Three complaints the prompt never mentions (noisy motor, leaking lid, hard-to-clean blades), 10 runs each, scoring the agent's reply right after the complaint.
+
+| | Old prompt | New prompt |
+|---|---|---|
+| Hand-labelled ("does its question pursue the problem?") | **7/30 (23%)** | **30/30 (100%)** |
+| Keyword scorer (upper bound) | 16/30 | 30/30 |
+
+**Lessons about the eval itself:**
+- **The first "100%" was contaminated.** The prompt's example used the eval's own customer line, so the model copied the answer. The example now uses a different product, and the eval only uses complaints the prompt doesn't contain.
+- **Keyword scoring isn't enough.** It can't tell "asked about the problem" from "acknowledged it, then asked something else", and it misses follow-ups that say "it" instead of the problem's name. It overstated the old prompt (16 vs 7). Hand labels are the real numbers here; an LLM judge is the scalable next step.
+- **The free tier is 15 requests/min** on Flash-Lite. The eval waits out 429s and leaves API errors out of the score.
+
+**Watch (new risks from this change):**
+- **Template copying:** 20 of the 20 noise and lid replies reused the example's question shape ("shuru se hai, ya kuch time baad?"). Across many calls the agent may sound scripted. Possible fixes: several varied examples, or the instruction "don't reuse the example's wording".
+- **Only the first follow-up is tested.** Whether the agent eventually moves on, rather than turning into an interrogation, is not measured yet.
+- **Reply length:** many replies run to 3 sentences against the "1–2" rule. That was true before the change too.
+- One reply asserted "this is a common issue". That's a small invented claim, not covered by the eval.

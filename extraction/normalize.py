@@ -3,7 +3,8 @@
 Two raw formats reach us:
   * voice bot  - Pipecat's universal context (OpenAI-like): string or [{type:text}] content,
                  assistant `tool_calls`, `tool`-role results, `developer`-role notes.
-  * text chat  - Anthropic content blocks: thinking / text / tool_use / tool_result.
+  * text chat  - Anthropic content blocks: thinking / text / tool_use / tool_result,
+                 or, with LLM_PROVIDER=gemini, the same OpenAI-like format as the voice bot.
 
 Output: [{"speaker": "agent" | "customer" | "system", "text": str}]
   - thinking blocks and tool results are dropped (never customer speech)

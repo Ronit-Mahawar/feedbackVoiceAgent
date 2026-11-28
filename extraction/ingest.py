@@ -59,7 +59,8 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
     # Model call happens outside the DB transaction - don't hold a write lock for ~10 s.
     try:
         if extractor is None:
-            from extraction.extract import MODEL, extract as extractor_fn
+            from extraction.extract import extract as extractor_fn, model_name
+            MODEL = model_name()
         else:
             extractor_fn, MODEL = extractor, getattr(extractor, "model", "injected")
         fb = extractor_fn(turns, customer)
@@ -81,6 +82,9 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
 
 
 def main():
+    # Run as a CLI, nothing else has loaded .env yet (LLM_PROVIDER, API keys).
+    from dotenv import load_dotenv
+    load_dotenv(ROOT / ".env", override=True)
     ap = argparse.ArgumentParser()
     ap.add_argument("calls", nargs="*", type=Path)
     ap.add_argument("--no-extract", action="store_true")

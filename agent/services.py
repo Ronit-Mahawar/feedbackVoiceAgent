@@ -3,10 +3,16 @@
 
     STT_PROVIDER = deepgram | sarvam          (default deepgram)
     TTS_PROVIDER = cartesia | elevenlabs | sarvam  (default cartesia)
+    LLM_PROVIDER = anthropic | gemini          (default anthropic, see llm_provider.py)
 """
 import os
+import sys
+from pathlib import Path
 
 from loguru import logger
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import llm_provider  # noqa: E402
 
 
 def _need(name: str) -> str:
@@ -33,7 +39,10 @@ def check_env() -> list[str]:
     per-call background task *after* WebRTC connects - the browser UI shows
     "Agent: CONNECTED" while the caller talks to silence (guide.md, Bug 4).
     """
-    missing = [] if os.getenv("ANTHROPIC_API_KEY") else ["ANTHROPIC_API_KEY"]
+    try:
+        missing = [] if llm_provider.api_key() else [llm_provider.api_key_var()]
+    except RuntimeError as e:  # unknown LLM_PROVIDER
+        missing = [str(e)]
     for var, default in DEFAULTS.items():
         choice = os.getenv(var, default)
         if (var, choice) not in REQUIRED:
@@ -107,12 +116,25 @@ def make_tts():
 
 
 def make_llm(system_prompt: str):
+    provider = llm_provider.provider()
+    model = llm_provider.model("live")
+    logger.info(f"LLM provider: {provider} ({model})")
+    if provider == "gemini":
+        from pipecat.services.google.llm import GoogleLLMService
+
+        # No explicit thinking config: Pipecat then sends the lowest level Google documents
+        # for the model ("minimal" for 3.5 Flash-Lite), the fastest first token (D32).
+        return GoogleLLMService(
+            api_key=_need("GEMINI_API_KEY"),
+            settings=GoogleLLMService.Settings(model=model, system_instruction=system_prompt),
+        )
+
     from pipecat.services.anthropic.llm import AnthropicLLMService
 
     return AnthropicLLMService(
         api_key=_need("ANTHROPIC_API_KEY"),
         settings=AnthropicLLMService.Settings(
-            model=os.getenv("LIVE_MODEL", "claude-haiku-5-5"),
+            model=model,
             system_instruction=system_prompt,
             # Low effort = fastest first token. Not "thinking disabled": with thinking off,
             # Haiku 5.5 tends to *say* its tool decisions out loud (D3, D16).

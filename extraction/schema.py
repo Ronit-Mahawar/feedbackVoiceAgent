@@ -1,4 +1,4 @@
-"""Structured feedback schema. Claude's output is constrained to this via structured
+"""Structured feedback schema. The LLM's output (Claude or Gemini) is constrained to this via structured
 outputs, then validated by Pydantic (decision.md D23).
 
 Design rules baked into the field descriptions (the model reads them):

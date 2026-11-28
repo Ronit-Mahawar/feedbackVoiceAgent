@@ -1,8 +1,9 @@
 """Text-mode call: the same prompt, tools and opener as the voice bot, typed in a terminal.
 
 Why: iterating on conversation design through a microphone is slow and costs STT/TTS
-money. This needs only ANTHROPIC_API_KEY, and saves transcripts in the same format as
-the voice bot, so Phase 3 extraction can be built and tested without making calls.
+money. This needs only the LLM key (ANTHROPIC_API_KEY or GEMINI_API_KEY, picked by
+LLM_PROVIDER), and saves transcripts in a format extraction/normalize.py reads, so
+Phase 3 extraction can be built and tested without making calls.
 
 Usage:
     uv run python agent/textchat.py                    # interactive, customer c001
@@ -17,7 +18,6 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import anthropic
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,81 +26,173 @@ from prompts import CALL_CONNECTED, build_system_prompt, opener  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", override=True)
-MODEL = os.getenv("LIVE_MODEL", "claude-haiku-5-5")
-
-
-def anthropic_tools() -> list[dict]:
-    return [{
-        "name": t["name"],
-        "description": t["description"],
-        "input_schema": {"type": "object", "properties": t["properties"],
-                         "required": t["required"], "additionalProperties": False},
-        "strict": True,
-    } for t in TOOLS]
+import llm_provider  # noqa: E402  (ROOT is on sys.path via call.py)
 
 
 def speak(text: str):
     print(f"\n\033[36mMaya:\033[0m {text}")
 
 
-class TextCall:
-    def __init__(self, customer: dict):
-        self.client = anthropic.Anthropic()
-        self.state = CallState(customer=customer)
-        self.system = build_system_prompt(customer)
-        self.tools = anthropic_tools()
-        first = opener(customer)
+# ---------- one backend per vendor ----------
+# Each backend keeps the vendor's native message history (needed for multi-turn tool use:
+# Anthropic thinking blocks, Gemini thought signatures) and exposes the same four calls.
+
+class AnthropicChat:
+    def __init__(self, system: str, first: str, model: str):
+        import anthropic
+        self.client, self.system, self.model = anthropic.Anthropic(), system, model
+        self.tools = [{
+            "name": t["name"], "description": t["description"],
+            "input_schema": {"type": "object", "properties": t["properties"],
+                             "required": t["required"], "additionalProperties": False},
+            "strict": True,
+        } for t in TOOLS]
         # Same shape as the voice bot's context: bracketed system note, then scripted opener.
         self.messages: list[dict] = [{"role": "user", "content": CALL_CONNECTED},
                                      {"role": "assistant", "content": first}]
+
+    def reply(self, user_text: str | None):
+        """Send the customer's line (or nothing, after tool results). Returns (texts, tool_calls)."""
+        if user_text is not None:
+            self.messages.append({"role": "user", "content": user_text})
+        resp = self.client.messages.create(
+            model=self.model, max_tokens=1024, system=self.system, tools=self.tools,
+            output_config={"effort": "low"}, messages=self.messages,
+        )
+        # Append the full content (incl. thinking blocks) - required for multi-turn tool use.
+        self.messages.append({"role": "assistant", "content": resp.content})
+        texts = [b.text.strip() for b in resp.content if b.type == "text" and b.text.strip()]
+        calls = [(b.id, b.name, b.input) for b in resp.content if b.type == "tool_use"]
+        return texts, (calls if resp.stop_reason == "tool_use" else [])
+
+    def tool_results(self, results: list[tuple]):
+        self.messages.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": cid, "content": json.dumps(res)}
+            for cid, _name, res in results]})
+
+    def agent_said(self, text: str):
+        self.messages.append({"role": "assistant", "content": text})
+
+    def transcript(self) -> list[dict]:
+        return [m if isinstance(m["content"], str) else
+                {**m, "content": [b if isinstance(b, dict) else b.model_dump(exclude_none=True)
+                                  for b in m["content"]]}
+                for m in self.messages]
+
+
+class GeminiChat:
+    def __init__(self, system: str, first: str, model: str):
+        from google import genai
+        from google.genai import types
+        self.types, self.model = types, model
+        self.client = genai.Client(api_key=llm_provider.api_key())
+        self.config = types.GenerateContentConfig(
+            system_instruction=system,
+            tools=[types.Tool(function_declarations=[types.FunctionDeclaration(
+                name=t["name"], description=t["description"],
+                parameters_json_schema={"type": "object", "properties": t["properties"],
+                                        "required": t["required"]},
+            ) for t in TOOLS])],
+            # Lowest thinking level = fastest reply, same as the voice bot (D32).
+            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
+            # We run the tools ourselves, so the SDK must not try to.
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        )
+        self.contents = [self._content("user", text=CALL_CONNECTED),
+                         self._content("model", text=first)]
+        # Portable log in Pipecat's (OpenAI-style) format, which normalize.py already reads.
+        self.log: list[dict] = [{"role": "user", "content": CALL_CONNECTED},
+                                {"role": "assistant", "content": first}]
+
+    def _content(self, role: str, text: str):
+        return self.types.Content(role=role, parts=[self.types.Part(text=text)])
+
+    def reply(self, user_text: str | None):
+        if user_text is not None:
+            self.contents.append(self._content("user", user_text))
+            self.log.append({"role": "user", "content": user_text})
+        resp = self.client.models.generate_content(
+            model=self.model, contents=self.contents, config=self.config)
+        if not resp.candidates or resp.candidates[0].content is None:
+            raise RuntimeError(f"Gemini returned no reply: {resp.prompt_feedback}")
+        # Keep the model's turn untouched: it carries the thought signatures Gemini
+        # needs to see again on the next request after a function call.
+        content = resp.candidates[0].content
+        self.contents.append(content)
+        parts = content.parts or []
+        texts = [p.text.strip() for p in parts if p.text and not p.thought and p.text.strip()]
+        calls = [(p.function_call.id, p.function_call.name, dict(p.function_call.args or {}))
+                 for p in parts if p.function_call]
+        entry = {"role": "assistant", "content": " ".join(texts)}
+        if calls:
+            entry["tool_calls"] = [{"id": cid, "type": "function",
+                                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+                                   for cid, name, args in calls]
+        self.log.append(entry)
+        return texts, calls
+
+    def tool_results(self, results: list[tuple]):
+        t = self.types
+        self.contents.append(t.Content(role="user", parts=[
+            t.Part(function_response=t.FunctionResponse(id=cid, name=name, response=res))
+            for cid, name, res in results]))
+        self.log += [{"role": "tool", "tool_call_id": cid, "content": json.dumps(res)}
+                     for cid, _name, res in results]
+
+    def agent_said(self, text: str):
+        self.contents.append(self._content("model", text))
+        self.log.append({"role": "assistant", "content": text})
+
+    def transcript(self) -> list[dict]:
+        return self.log
+
+
+BACKENDS = {"anthropic": AnthropicChat, "gemini": GeminiChat}
+
+
+class TextCall:
+    def __init__(self, customer: dict):
+        self.provider, self.model = llm_provider.provider(), llm_provider.model("live")
+        self.state = CallState(customer=customer)
+        first = opener(customer)
+        self.chat = BACKENDS[self.provider](build_system_prompt(customer), first, self.model)
         self.started = time.time()
         self.latencies_ms: list[int] = []
         speak(first)
 
     def customer_says(self, text: str):
-        self.messages.append({"role": "user", "content": text})
+        pending: str | None = text
         while True:
             t0 = time.perf_counter()
-            resp = self.client.messages.create(
-                model=MODEL, max_tokens=1024, system=self.system, tools=self.tools,
-                output_config={"effort": "low"}, messages=self.messages,
-            )
+            texts, calls = self.chat.reply(pending)
+            pending = None
             self.latencies_ms.append(round((time.perf_counter() - t0) * 1000))
-            # Append the full content (incl. thinking blocks) - required for multi-turn tool use.
-            self.messages.append({"role": "assistant", "content": resp.content})
-            for block in resp.content:
-                if block.type == "text" and block.text.strip():
-                    speak(block.text.strip())
-            if resp.stop_reason != "tool_use":
+            for t in texts:
+                speak(t)
+            if not calls:
                 return
             results = []
-            for block in resp.content:
-                if block.type == "tool_use":
-                    result = run_tool(self.state, block.name, block.input)
-                    print(f"   \033[33m🔧 {block.name}({json.dumps(block.input, ensure_ascii=False)})"
-                          f" -> {result}\033[0m")
-                    results.append({"type": "tool_result", "tool_use_id": block.id,
-                                    "content": json.dumps(result)})
-            self.messages.append({"role": "user", "content": results})
+            for cid, name, args in calls:
+                result = run_tool(self.state, name, args)
+                print(f"   \033[33m🔧 {name}({json.dumps(args, ensure_ascii=False)}) -> {result}\033[0m")
+                results.append((cid, name, result))
+            self.chat.tool_results(results)
             if self.state.ended:
                 # Voice bot speaks this via TTS and Pipecat appends it to the context;
                 # mirror that here so text transcripts have the same shape.
                 speak(self.state.goodbye)
-                self.messages.append({"role": "assistant", "content": self.state.goodbye})
+                self.chat.agent_said(self.state.goodbye)
                 return
 
     def save(self) -> Path:
         call_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-text"
         out = ROOT / "calls" / call_id
         out.mkdir(parents=True, exist_ok=True)
-        messages = [m if isinstance(m["content"], str) else
-                    {**m, "content": [b if isinstance(b, dict) else b.model_dump(exclude_none=True)
-                                      for b in m["content"]]}
-                    for m in self.messages]
         (out / "transcript.json").write_text(json.dumps({
             "call_id": call_id, "channel": "text", "customer_id": self.state.customer["id"],
+            "llm": f"{self.provider}/{self.model}",
             "duration_s": round(time.time() - self.started), "state": self.state.to_dict(),
-            "llm_latency_ms": self.latencies_ms, "messages": messages,
+            "llm_latency_ms": self.latencies_ms, "messages": self.chat.transcript(),
         }, indent=2, ensure_ascii=False))
         return out
 
@@ -116,8 +208,11 @@ def main():
         customer = load_customer(args.customer)
     except NotCallable as e:
         sys.exit(str(e))
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        sys.exit("Set ANTHROPIC_API_KEY in .env")
+    try:
+        if not llm_provider.api_key():
+            sys.exit(f"Set {llm_provider.api_key_var()} in .env (LLM_PROVIDER={llm_provider.provider()})")
+    except RuntimeError as e:
+        sys.exit(str(e))
 
     call = TextCall(customer)
     lines = iter(args.script.read_text().splitlines()) if args.script else None

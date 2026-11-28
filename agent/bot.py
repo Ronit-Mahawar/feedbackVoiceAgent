@@ -1,4 +1,4 @@
-"""Live feedback call.  Browser mic -> STT -> Claude (goal prompt + tools) -> TTS -> speaker.
+"""Live feedback call.  Browser mic -> STT -> LLM (Claude or Gemini; goal prompt + tools) -> TTS -> speaker.
 
 Run:   uv run python agent/bot.py             (CUSTOMER_ID in .env picks who we "call")
 Open:  http://localhost:7860  in Chrome, click Connect, talk.
@@ -102,7 +102,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     stt, tts = make_stt(), make_tts()
     llm = make_llm(build_system_prompt(customer))
 
-    # The context starts with a bracketed system note (Claude needs a user-role first
+    # The context starts with a bracketed system note (Claude and Gemini want a user-role first
     # message); the scripted opener is then appended as the agent's first turn (D18).
     context = LLMContext(messages=[{"role": "user", "content": CALL_CONNECTED}], tools=tool_schemas())
     aggregators = LLMContextAggregatorPair(

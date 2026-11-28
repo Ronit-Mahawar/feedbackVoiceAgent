@@ -23,7 +23,7 @@ This is a living document, updated each phase. Use it to rehearse explaining the
 
 ```
 Customer DB → start call (browser WebRTC now, Twilio later)
-  → Pipecat pipeline: audio → VAD/turn detection → STT → Claude Haiku (goal prompt + tools) → TTS → audio
+  → Pipecat pipeline: audio → VAD/turn detection → STT → LLM: Claude Haiku or Gemini Flash-Lite, via LLM_PROVIDER (goal prompt + tools) → TTS → audio
   → call ends via tool (end_call / schedule_callback / escalate_to_human)
   → transcript → Claude Sonnet extraction (JSON schema) → SQLite → dashboard
 ```
@@ -76,7 +76,7 @@ Results go to `spike/results/*.json`, with a summary table printed to the termin
 transport.input()   browser mic audio over WebRTC
 → STT               streaming speech-to-text (Deepgram Nova-3, language=multi)
 → user aggregator   Silero VAD + Smart Turn v3 decide when the user's turn starts and ends
-→ LLM               Claude Haiku 5.5, low effort, streaming tokens
+→ LLM               Claude Haiku 5.5 (low effort) or Gemini 3.5 Flash-Lite (minimal thinking), streaming tokens (D32)
 → TTS               starts speaking on the first sentence, before the reply has finished generating
 → transport.output()
 → assistant aggregator  records what was *actually spoken* (cut short on barge-in)
@@ -112,7 +112,7 @@ Each call writes `calls/<id>/transcript.json` and `calls/<id>/latency.jsonl`.
 5. **Permission to skip.** Covering 3 topics well is explicitly better than rushing through 6.
 6. **Extraction happens after the call**, so the agent never needs to "fill a field".
 
-**How to try it (only needs `ANTHROPIC_API_KEY`):**
+**How to try it (only needs the LLM key: `GEMINI_API_KEY` or `ANTHROPIC_API_KEY`, per `LLM_PROVIDER`):**
 ```bash
 uv run python agent/textchat.py --customer c001
 ```
