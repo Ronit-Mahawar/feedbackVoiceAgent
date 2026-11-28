@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% from "_macros.html" import severity, sentiment %}
+{% block title %}{{ call.name }}{% endblock %}
+{% block content %}
+<p><a href="/">← All calls</a></p>
+<div class="call-head">
+  <h2>{{ call.name }}</h2>
+  <span class="meta">{{ call.product }}</span>
+  <span class="meta">{{ call.created_at }} · {{ call.channel }} · {{ call.duration_s | duration }}</span>
+  <span class="meta">Outcome: <strong>{{ call.outcome_label }}</strong>{% if call.callback_time %} · call back {{ call.callback_time }}{% endif %}</span>
+</div>
+
+<div class="grid">
+  <section class="card span-7">
+    <h2>Transcript</h2>
+    <p class="sub">As spoken; system events in grey</p>
+    {% if call.turns %}
+    <div class="turns">
+      {% for t in call.turns %}
+      <div class="turn {{ t.speaker }}">{% if t.speaker != 'system' %}<span class="who">{{ 'Maya (agent)' if t.speaker == 'agent' else call.name }}</span>{% endif %}{{ t.text }}</div>
+      {% endfor %}
+    </div>
+    {% else %}<div class="empty">Nothing was said on this call.</div>{% endif %}
+  </section>
+
+  <section class="card span-5">
+    <h2>Extracted feedback</h2>
+    {% set fb = call.feedback %}
+    {% if fb %}
+    <p class="sub">{{ fb.model }} · {{ fb.extracted_at }}{% if fb.dropped_quotes %} · {{ fb.dropped_quotes }} unverifiable quote{{ 's' if fb.dropped_quotes != 1 }} removed{% endif %}</p>
+    <p>{{ fb.summary }}</p>
+    <dl class="facts">
+      <dt>Sentiment</dt><dd>{{ sentiment(fb.overall_sentiment) }}</dd>
+      <dt>Rating</dt><dd>{{ fb.overall_rating ~ ' / 10' if fb.overall_rating is not none else 'Not stated' }}</dd>
+      <dt>Recommend</dt><dd>{{ fb.would_recommend | label }}</dd>
+      <dt>Depth</dt><dd>{{ fb.feedback_depth | label }}</dd>
+      <dt>Language</dt><dd>{{ fb.languages | map('capitalize') | join(', ') or '-' }}</dd>
+      {% if fb.follow_up_needed %}<dt>Follow up</dt><dd><strong>Needed</strong> · {{ fb.follow_up_reason }}</dd>{% endif %}
+    </dl>
+    {% if fb.topics %}<div class="section-title">Topics</div>
+      {% for t in fb.topics %}<div class="topic"><div class="t"><strong>{{ t.label }}</strong>{{ sentiment(t.sentiment) }}</div>
+        <div>{{ t.summary }}</div>{% if t.quote %}<blockquote>“{{ t.quote }}”</blockquote>{% endif %}</div>{% endfor %}
+    {% endif %}
+    {% if fb.issues %}<div class="section-title">Issues</div>
+      <table><tbody>{% for i in fb.issues %}<tr><td>{{ severity(i.severity) }}</td><td>{{ i.description }}{% if i.resolved %} <span class="muted">(resolved)</span>{% endif %}</td></tr>{% endfor %}</tbody></table>
+    {% endif %}
+    {% if fb.suggestions %}<div class="section-title">Suggestions</div>
+      <ul class="plain">{% for s in fb.suggestions %}<li>{{ s }}</li>{% endfor %}</ul>{% endif %}
+    {% else %}
+    <p class="sub">Extraction {{ call.extraction_status }}</p>
+    <div class="empty">{{ call.extraction_error or 'No feedback extracted for this call.' }}</div>
+    {% endif %}
+
+    {% if call.escalations %}<div class="section-title">Escalations</div>
+      <table><tbody>{% for e in call.escalations %}<tr><td class="nowrap"><strong>{{ e.ticket }}</strong></td><td>{{ severity(e.severity) }}</td><td>{{ e.issue }}</td>
+        <td>{% if e.status == 'open' %}<form method="post" action="/escalations/{{ e.ticket }}/resolve"><button class="small">Resolve</button></form>{% else %}<span class="muted">{{ e.status | label }}</span>{% endif %}</td></tr>{% endfor %}</tbody></table>
+    {% endif %}
+
+    {% if latency %}<div class="section-title">Response latency</div>
+      <dl class="facts"><dt>Median</dt><dd>{{ latency.median }} ms</dd><dt>p90</dt><dd>{{ latency.p90 }} ms</dd>
+        <dt>Slowest</dt><dd>{{ latency.max }} ms</dd><dt>Replies</dt><dd>{{ latency.n }}</dd></dl>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

@@ -1,0 +1,14 @@
+[
+  {"id": "en_01", "category": "english", "text": "Yeah the product is good, but the delivery took almost a week."},
+  {"id": "en_02", "category": "english", "text": "Honestly I'd give it a seven out of ten, the packaging was damaged."},
+  {"id": "en_03", "category": "english", "text": "Can you call me back after six? I'm driving right now."},
+  {"id": "hi_01", "category": "hindi", "text": "haan ji product accha hai, koi problem nahi hai"},
+  {"id": "hi_02", "category": "hindi", "text": "delivery wala bahut der se aaya aur phone bhi nahi uthaya"},
+  {"id": "mx_01", "category": "hinglish", "text": "delivery thoda late tha but product accha hai"},
+  {"id": "mx_02", "category": "hinglish", "text": "mujhe refund chahiye tha but customer care ne koi response nahi diya"},
+  {"id": "mx_03", "category": "hinglish", "text": "overall experience theek tha, main apne friends ko recommend karunga"},
+  {"id": "mx_04", "category": "hinglish", "text": "blender ki motor bahut noise karti hai, is that normal?"},
+  {"id": "mx_05", "category": "hinglish", "text": "abhi main busy hoon, aap kal subah das baje call kar sakte ho"},
+  {"id": "nm_01", "category": "names_numbers", "text": "my order number is four five two nine, delivered to Andheri East, Mumbai"},
+  {"id": "nm_02", "category": "names_numbers", "text": "main Priya Sharma bol rahi hoon, maine pandrah November ko order kiya tha"}
+]

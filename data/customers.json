@@ -1,0 +1,50 @@
+[
+  {
+    "id": "c001",
+    "name": "Priya Sharma",
+    "phone": "+910000000001",
+    "consented": true,
+    "product": "Acme PowerBlend 600 blender",
+    "order_date": "2026-11-12",
+    "delivered_date": "2026-11-18",
+    "delivery_note": "arrived 3 days after the promised date",
+    "past_tickets": [],
+    "language_hint": "hinglish"
+  },
+  {
+    "id": "c002",
+    "name": "Rahul Verma",
+    "phone": "+910000000002",
+    "consented": true,
+    "product": "Acme AirPure 300 air purifier",
+    "order_date": "2026-11-05",
+    "delivered_date": "2026-11-07",
+    "delivery_note": "on time",
+    "past_tickets": ["2026-11-10: asked how to reset the filter indicator (resolved)"],
+    "language_hint": "english"
+  },
+  {
+    "id": "c003",
+    "name": "Anjali Iyer",
+    "phone": "+910000000003",
+    "consented": true,
+    "product": "Acme SteamPro iron",
+    "order_date": "2026-11-01",
+    "delivered_date": "2026-11-04",
+    "delivery_note": "on time",
+    "past_tickets": ["2026-11-15: reported water leaking from the base (open, no reply yet)"],
+    "language_hint": "english"
+  },
+  {
+    "id": "c004",
+    "name": "Vikram Singh",
+    "phone": "+910000000004",
+    "consented": false,
+    "product": "Acme ChillMax 1.5T air conditioner",
+    "order_date": "2026-10-20",
+    "delivered_date": "2026-10-25",
+    "delivery_note": "on time; installation done 2 days later",
+    "past_tickets": [],
+    "language_hint": "hindi"
+  }
+]

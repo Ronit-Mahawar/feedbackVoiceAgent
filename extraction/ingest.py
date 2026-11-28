@@ -1,0 +1,108 @@
+"""Ingest finished calls: calls/<id>/transcript.json -> SQLite (calls, feedback, escalations).
+
+Idempotent and retryable: the call row is written *before* extraction, so a failed or
+interrupted extraction leaves status 'failed'/'pending' and the next run picks it up.
+
+Usage:
+    uv run python -m extraction.ingest                 # every call dir not yet extracted
+    uv run python -m extraction.ingest calls/<id>      # one call
+    uv run python -m extraction.ingest --no-extract    # store calls only (no API key needed)
+"""
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Callable
+
+from db.database import (calls_needing_extraction, connect, get_customer, save_escalations,
+                         save_feedback, set_extraction_status, upsert_call)
+from extraction.normalize import customer_word_count, normalize
+
+ROOT = Path(__file__).resolve().parent.parent
+CALLS = ROOT / "calls"
+
+# Outcomes where no conversation happened - nothing to extract, don't pay for a model call.
+NO_CONVERSATION = {"customer_busy", "customer_declined", "wrong_person", "no_response",
+                   "technical_failure"}
+MIN_CUSTOMER_WORDS = 5
+
+
+def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: bool = True) -> dict:
+    """Store one call and (optionally) extract its feedback. Returns a short status dict.
+
+    `extractor(turns, customer) -> CallFeedback` is injectable so tests run without the API.
+    """
+    raw = json.loads((call_dir / "transcript.json").read_text())
+    turns = normalize(raw["messages"])
+    state = raw.get("state", {})
+    call_id = raw["call_id"]
+
+    with connect() as conn:
+        customer = get_customer(conn, raw["customer_id"])
+        if customer is None:
+            raise ValueError(f"{call_id}: unknown customer {raw['customer_id']}")
+        upsert_call(conn, {
+            "id": call_id, "customer_id": customer["id"], "channel": raw.get("channel", "unknown"),
+            "duration_s": raw.get("duration_s"), "outcome": state.get("outcome"),
+            "callback_time": state.get("callback_time"), "turns": turns,
+        })
+        save_escalations(conn, call_id, state.get("escalations", []))
+
+        words = customer_word_count(turns)
+        if state.get("outcome") in NO_CONVERSATION or words < MIN_CUSTOMER_WORDS:
+            set_extraction_status(conn, call_id, "skipped",
+                                  f"outcome={state.get('outcome')}, customer_words={words}")
+            return {"call_id": call_id, "status": "skipped"}
+        if not do_extract:
+            return {"call_id": call_id, "status": "pending"}
+
+    # Model call happens outside the DB transaction - don't hold a write lock for ~10 s.
+    try:
+        if extractor is None:
+            from extraction.extract import MODEL, extract as extractor_fn
+        else:
+            extractor_fn, MODEL = extractor, getattr(extractor, "model", "injected")
+        fb = extractor_fn(turns, customer)
+        from extraction.extract import verify_quotes
+        dropped = verify_quotes(fb, turns)
+        data = fb.model_dump()
+        if data["overall_rating"] is not None and not 1 <= data["overall_rating"] <= 10:
+            data["overall_rating"] = None
+    except Exception as e:  # keep the call; mark it for retry
+        with connect() as conn:
+            set_extraction_status(conn, call_id, "failed", f"{type(e).__name__}: {e}"[:500])
+        return {"call_id": call_id, "status": "failed", "error": str(e)}
+
+    with connect() as conn:
+        save_feedback(conn, call_id, data, MODEL, dropped)
+        set_extraction_status(conn, call_id, "done")
+    return {"call_id": call_id, "status": "done", "sentiment": data["overall_sentiment"],
+            "issues": len(data["issues"]), "dropped_quotes": dropped}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("calls", nargs="*", type=Path)
+    ap.add_argument("--no-extract", action="store_true")
+    args = ap.parse_args()
+
+    dirs = args.calls or sorted(p.parent for p in CALLS.glob("*/transcript.json"))
+    if not args.calls:  # skip calls that are already done/skipped
+        with connect() as conn:
+            done = {r[0] for r in conn.execute(
+                "SELECT id FROM calls WHERE extraction_status IN ('done', 'skipped')")}
+        dirs = [d for d in dirs if d.name not in done]
+    if not dirs:
+        print("Nothing to ingest.")
+        return
+    for d in dirs:
+        result = ingest_call(d, do_extract=not args.no_extract)
+        print(json.dumps(result, ensure_ascii=False))
+    with connect() as conn:
+        left = calls_needing_extraction(conn)
+    if left:
+        print(f"{len(left)} call(s) still pending/failed: {', '.join(left)}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

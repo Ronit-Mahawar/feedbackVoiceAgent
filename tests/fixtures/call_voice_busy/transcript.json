@@ -1,0 +1,18 @@
+{
+  "call_id": "fx-voice-busy",
+  "channel": "webrtc",
+  "customer_id": "c002",
+  "duration_s": 21,
+  "state": {"outcome": "customer_busy", "callback_time": "tomorrow after 6", "escalations": [], "ended": true,
+            "goodbye": "No problem Rahul, I'll call tomorrow after six. Drive safe!"},
+  "messages": [
+    {"role": "user", "content": "[call connected]"},
+    {"role": "assistant", "content": "Hi, is this Rahul? This is Maya, Acme's AI assistant. This call is recorded. I'm calling about your AirPure 300 air purifier. Do you have two minutes?"},
+    {"role": "user", "content": "I'm driving, call me tomorrow after 6"},
+    {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "schedule_callback", "arguments": "{\"when\": \"tomorrow after 6\"}"}}]},
+    {"role": "tool", "tool_call_id": "c1", "content": "{\"status\": \"scheduled\"}"},
+    {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "end_call", "arguments": "{\"reason\": \"customer_busy\", \"goodbye\": \"No problem Rahul, I'll call tomorrow after six. Drive safe!\"}"}}]},
+    {"role": "tool", "tool_call_id": "c2", "content": "{\"status\": \"hanging_up\"}"},
+    {"role": "assistant", "content": "No problem Rahul, I'll call tomorrow after six. Drive safe!"}
+  ]
+}

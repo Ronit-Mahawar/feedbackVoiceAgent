@@ -1,0 +1,14 @@
+{% macro severity(level) -%}
+<span class="sev {{ level }}">
+  {%- if level in ('high', 'urgent') -%}
+  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 1 11 10H1Z" fill="currentColor"/></svg>
+  {%- elif level in ('medium', 'normal') -%}
+  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor"/></svg>
+  {%- else -%}
+  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="3.5" fill="currentColor"/></svg>
+  {%- endif %} {{ level | label }}</span>
+{%- endmacro %}
+
+{% macro sentiment(s) -%}
+{% if s %}<span class="chip"><span class="dot {{ s }}"></span>{{ s | label }}</span>{% else %}<span class="muted">-</span>{% endif %}
+{%- endmacro %}

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Feedback calls{% endblock %} · Acme</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Acme feedback calls</h1>
+    <nav>
+      <a href="/" class="{{ 'active' if active == 'overview' }}">Overview</a>
+      <a href="/escalations" class="{{ 'active' if active == 'escalations' }}">Escalations</a>
+    </nav>
+  </header>
+  <main>
+    {% if ov and ov.is_demo %}
+    <div class="banner"><strong>Demo data.</strong> These calls and their feedback are hand-written samples
+      (<code>python -m db.demo</code>), not real extractions.</div>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </main>
+  <script src="/static/tip.js"></script>
+</body>
+</html>

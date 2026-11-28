@@ -1,0 +1,29 @@
+{
+  "call_id": "fx-text-escalation",
+  "channel": "text",
+  "customer_id": "c003",
+  "duration_s": 95,
+  "state": {"outcome": "completed", "callback_time": null,
+            "escalations": [{"issue": "SteamPro iron leaks water from the base; ticket from 15 Nov has had no reply", "severity": "normal", "ticket": "ESC-4217"}],
+            "ended": true, "goodbye": "Thanks Anjali, the support team will call you soon. Bye!"},
+  "messages": [
+    {"role": "user", "content": "[call connected]"},
+    {"role": "assistant", "content": "Hi, is this Anjali? This is Maya, Acme's AI assistant. This call is recorded. I'm calling about your SteamPro iron. Do you have two minutes?"},
+    {"role": "user", "content": "Yes. Honestly I'm annoyed. The iron is STILL leaking water and nobody replied to my complaint."},
+    {"role": "assistant", "content": [
+      {"type": "thinking", "thinking": "", "signature": "sig-abc"},
+      {"type": "text", "text": "I'm really sorry, Anjali, that's frustrating, especially with no reply. Let me raise this with our support team right now."},
+      {"type": "tool_use", "id": "toolu_1", "name": "escalate_to_human", "input": {"issue": "SteamPro iron leaks water from the base; ticket from 15 Nov has had no reply", "severity": "normal"}}
+    ]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "{\"status\": \"ticket_created\", \"ticket_id\": \"ESC-4217\", \"say_ticket_as\": \"4 2 1 7\"}"}]},
+    {"role": "assistant", "content": [
+      {"type": "text", "text": "Done, your ticket number is four two one seven, and someone will call you within a day. Apart from the leak, how's the ironing itself?"}
+    ]},
+    {"role": "user", "content": "When it works it heats up fast, I'd say 4 out of 10 overall because of the leak."},
+    {"role": "assistant", "content": [
+      {"type": "tool_use", "id": "toolu_2", "name": "end_call", "input": {"reason": "completed", "goodbye": "Thanks Anjali, the support team will call you soon. Bye!"}}
+    ]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "{\"status\": \"hanging_up\"}"}]},
+    {"role": "assistant", "content": "Thanks Anjali, the support team will call you soon. Bye!"}
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "call_id": "fx-voice-hinglish",
+  "channel": "webrtc",
+  "customer_id": "c001",
+  "duration_s": 142,
+  "state": {"outcome": "completed", "callback_time": null, "escalations": [], "ended": true,
+            "goodbye": "Thank you so much Priya, motor noise wali baat main team ko zaroor bataungi. Take care!"},
+  "messages": [
+    {"role": "user", "content": "[call connected]"},
+    {"role": "assistant", "content": "Hi, is this Priya? This is Maya, Acme's AI assistant. This call is recorded. I'm calling about your PowerBlend 600 blender. Do you have two minutes?"},
+    {"role": "user", "content": "haan haan bolo, do minute hai"},
+    {"role": "assistant", "content": "Great, thank you! Toh blender kaisa chal raha hai ab tak?"},
+    {"role": "user", "content": "blender accha hai, smoothie ekdum smooth banti hai"},
+    {"role": "user", "content": "but motor bahut noise karti hai, subah sab uth jaate hain"},
+    {"role": "assistant", "content": "Arre, subah subah sab uth jaate hain, that's annoying! Noise shuru se hi hai ya baad mein badhi?"},
+    {"role": "user", "content": "shuru se hi hai. aur delivery bhi teen din late aayi thi"},
+    {"role": "assistant", "content": "Haan, I can see it came three days late, sorry about that. Kisi friend ko recommend karogi?"},
+    {"role": "user", "content": "noise ki wajah se pakka nahi bolungi, shayad. agar quieter model ho toh zaroor"},
+    {"role": "developer", "content": "[The call has run about four minutes. Start wrapping up warmly now.]"},
+    {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "end_call", "arguments": "{\"reason\": \"completed\", \"goodbye\": \"Thank you so much Priya, motor noise wali baat main team ko zaroor bataungi. Take care!\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "{\"status\": \"hanging_up\"}"},
+    {"role": "assistant", "content": "Thank you so much Priya, motor noise wali baat main team ko zaroor bataungi. Take care!"}
+  ]
+}

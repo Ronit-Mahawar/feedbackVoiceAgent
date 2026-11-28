@@ -1,0 +1,143 @@
+{% extends "base.html" %}
+{% from "_macros.html" import severity, sentiment %}
+{% set active = 'overview' %}
+{% block content %}
+
+<section class="kpis">
+  <div class="card kpi"><div class="label">Calls</div><div class="value">{{ ov.calls }}</div>
+    <div class="note">{{ ov.extraction.get('done', 0) }} extracted · {{ ov.extraction.get('skipped', 0) }} skipped{% if ov.extraction.get('failed') %} · {{ ov.extraction.failed }} failed{% endif %}</div></div>
+  <div class="card kpi"><div class="label">Gave feedback</div><div class="value">{{ ov.feedback_rate }}%</div>
+    <div class="note">{{ ov.with_feedback }} of {{ ov.calls }} calls</div></div>
+  <div class="card kpi"><div class="label">Average rating</div>
+    <div class="value">{{ ov.rating_avg if ov.rating_avg is not none else '-' }}</div>
+    <div class="note">out of 10 · stated in {{ ov.rating_n }} call{{ 's' if ov.rating_n != 1 }}</div></div>
+  <div class="card kpi"><div class="label">Would recommend</div>
+    <div class="value">{{ ov.recommend_yes_pct ~ '%' if ov.recommend_yes_pct is not none else '-' }}</div>
+    <div class="note">of {{ ov.recommend_asked }} who were asked</div></div>
+  <div class="card kpi"><div class="label">Open escalations</div><div class="value">{{ ov.open_escalations }}</div>
+    <div class="note"><a href="/escalations">View tickets</a></div></div>
+  <div class="card kpi"><div class="label">Callbacks requested</div><div class="value">{{ ov.pending_callbacks }}</div>
+    <div class="note">customer was busy</div></div>
+</section>
+
+<div class="grid">
+  <section class="card span-5">
+    <h2>Overall sentiment</h2>
+    <p class="sub">Calls with extracted feedback</p>
+    {% set total = sentiment_parts | sum(attribute='n') %}
+    {% if total %}
+    <div class="segbar" role="img" aria-label="{% for p in sentiment_parts %}{{ p.label }} {{ p.n }}; {% endfor %}">
+      {% for p in sentiment_parts if p.n %}
+      <div class="seg {{ p.key }}" style="flex: {{ p.n }}" data-tip data-tip-key="1"
+           data-tip-value="{{ p.n }} call{{ 's' if p.n != 1 }} · {{ p.pct }}%" data-tip-label="{{ p.label }}"
+           aria-label="{{ p.label }}: {{ p.n }} ({{ p.pct }}%)">{% if p.pct >= 12 %}{{ p.pct }}%{% endif %}</div>
+      {% endfor %}
+    </div>
+    <div class="legend">{% for p in sentiment_parts %}<span><i class="key {{ p.key }}"></i>{{ p.label }}</span>{% endfor %}</div>
+    <details class="tableview"><summary>Show table</summary>
+      <table><thead><tr><th>Sentiment</th><th class="num">Calls</th></tr></thead><tbody>
+      {% for s, n in ov.sentiment.items() %}<tr><td>{{ s | label }}</td><td class="num">{{ n }}</td></tr>{% endfor %}
+      </tbody></table></details>
+    {% else %}<div class="empty">No extracted feedback yet.</div>{% endif %}
+  </section>
+
+  <section class="card span-7">
+    <h2>What customers talk about</h2>
+    <p class="sub">Mentions per topic, negative to the left and positive to the right</p>
+    {% if topics %}
+    <div class="div-head"><span></span><span class="l">Negative</span><span class="r">Positive</span></div>
+    {% for t in topics %}
+    <div class="div-row">
+      <span class="name" title="{{ t.label }}">{{ t.label }}</span>
+      <div class="half l">
+        {% if t.negative %}<div class="b negative" style="width: {{ t.w_neg }}%" data-tip data-tip-key="1"
+          data-tip-value="{{ t.negative }} negative" data-tip-label="{{ t.label }}"
+          aria-label="{{ t.label }}: {{ t.negative }} negative"></div>{% endif %}
+        {% if t.middle %}<div class="b middle" style="width: {{ t.w_mid }}%; border-radius: 0" data-tip data-tip-key="1"
+          data-tip-value="{{ t.middle }} neutral or mixed" data-tip-label="{{ t.label }}"
+          aria-label="{{ t.label }}: {{ t.middle }} neutral or mixed"></div>{% endif %}
+      </div>
+      <div class="half r">
+        {% if t.middle %}<div class="b middle" style="width: {{ t.w_mid }}%; border-radius: 0" data-tip data-tip-key="1"
+          data-tip-value="{{ t.middle }} neutral or mixed" data-tip-label="{{ t.label }}" tabindex="-1"
+          aria-hidden="true"></div>{% endif %}
+        {% if t.positive %}<div class="b positive" style="width: {{ t.w_pos }}%" data-tip data-tip-key="1"
+          data-tip-value="{{ t.positive }} positive" data-tip-label="{{ t.label }}"
+          aria-label="{{ t.label }}: {{ t.positive }} positive"></div>{% endif %}
+      </div>
+    </div>
+    {% endfor %}
+    <div class="legend"><span><i class="key negative"></i>Negative</span><span><i class="key middle"></i>Neutral or mixed</span><span><i class="key positive"></i>Positive</span></div>
+    <details class="tableview"><summary>Show table</summary>
+      <table><thead><tr><th>Topic</th><th class="num">Negative</th><th class="num">Mixed</th><th class="num">Neutral</th><th class="num">Positive</th></tr></thead><tbody>
+      {% for t in topics %}<tr><td>{{ t.label }}</td><td class="num">{{ t.negative }}</td><td class="num">{{ t.mixed }}</td><td class="num">{{ t.neutral }}</td><td class="num">{{ t.positive }}</td></tr>{% endfor %}
+      </tbody></table></details>
+    {% else %}<div class="empty">No topics extracted yet.</div>{% endif %}
+  </section>
+
+  <section class="card span-6">
+    <h2>Open issues by category</h2>
+    <p class="sub">Unresolved problems customers reported</p>
+    {% for c in issue_cats if c.open %}
+    <div class="hbar">
+      <span class="name">{{ c.label }}</span>
+      <div class="track"><div class="fill" style="width: {{ 100 * c.open / issue_max * 0.85 }}%" data-tip
+        data-tip-value="{{ c.open }} open{% if c.high %} · {{ c.high }} high severity{% endif %}" data-tip-label="{{ c.label }}"
+        aria-label="{{ c.label }}: {{ c.open }} open"></div>
+        <span class="val">{{ c.open }}{% if c.high %} <small>({{ c.high }} high)</small>{% endif %}</span></div>
+    </div>
+    {% else %}<div class="empty">No open issues.</div>{% endfor %}
+    {% if issue_cats %}
+    <details class="tableview"><summary>Show table</summary>
+      <table><thead><tr><th>Category</th><th class="num">Open</th><th class="num">High</th><th class="num">All time</th></tr></thead><tbody>
+      {% for c in issue_cats %}<tr><td>{{ c.label }}</td><td class="num">{{ c.open }}</td><td class="num">{{ c.high }}</td><td class="num">{{ c.total }}</td></tr>{% endfor %}
+      </tbody></table></details>
+    {% endif %}
+  </section>
+
+  <section class="card span-6">
+    <h2>Call outcomes</h2>
+    <p class="sub">How each call ended</p>
+    {% for o in outcomes %}
+    <div class="hbar">
+      <span class="name">{{ o.label }}</span>
+      <div class="track"><div class="fill" style="width: {{ 100 * o.n / outcome_max * 0.85 }}%" data-tip
+        data-tip-value="{{ o.n }} call{{ 's' if o.n != 1 }}" data-tip-label="{{ o.label }}" aria-label="{{ o.label }}: {{ o.n }}"></div>
+        <span class="val">{{ o.n }}</span></div>
+    </div>
+    {% else %}<div class="empty">No calls yet.</div>{% endfor %}
+  </section>
+
+  <section class="card span-12">
+    <h2>Issues to act on</h2>
+    <p class="sub">Unresolved, most severe first</p>
+    {% if open_issues %}
+    <div class="table-wrap"><table>
+      <thead><tr><th>Severity</th><th>Issue</th><th>Category</th><th>Customer</th><th>Product</th><th>Call</th></tr></thead>
+      <tbody>{% for i in open_issues %}
+        <tr><td>{{ severity(i.severity) }}</td><td>{{ i.description }}</td><td>{{ i.category | label }}</td>
+          <td>{{ i.name }}</td><td class="muted">{{ i.product }}</td>
+          <td><a href="/calls/{{ i.call_id }}">{{ i.created_at[:10] }}</a></td></tr>
+      {% endfor %}</tbody></table></div>
+    {% else %}<div class="empty">Nothing open.</div>{% endif %}
+  </section>
+
+  <section class="card span-12">
+    <h2>Recent calls</h2>
+    <p class="sub">Click a call to read the transcript and its extracted feedback</p>
+    {% if calls %}
+    <div class="table-wrap"><table>
+      <thead><tr><th>When</th><th>Customer</th><th>Outcome</th><th>Sentiment</th><th class="num">Rating</th><th class="num">Length</th><th>Summary</th></tr></thead>
+      <tbody>{% for c in calls %}
+        <tr><td class="nowrap"><a href="/calls/{{ c.id }}">{{ c.created_at[:16] }}</a></td>
+          <td>{{ c.name }}<div class="muted">{{ c.product }}</div></td>
+          <td>{{ c.outcome_label }}{% if c.callback_time %}<div class="muted">call back: {{ c.callback_time }}</div>{% endif %}</td>
+          <td>{{ sentiment(c.overall_sentiment) }}</td>
+          <td class="num">{{ c.overall_rating if c.overall_rating is not none else '-' }}</td>
+          <td class="num">{{ c.duration_s | duration }}</td>
+          <td class="clip">{% if c.summary %}{{ c.summary }}{% elif c.extraction_status == 'skipped' %}<span class="muted">No conversation to extract</span>{% else %}<span class="muted">Extraction {{ c.extraction_status }}</span>{% endif %}</td></tr>
+      {% endfor %}</tbody></table></div>
+    {% else %}<div class="empty">No calls yet. Make one with <code>python agent/textchat.py</code>.</div>{% endif %}
+  </section>
+</div>
+{% endblock %}

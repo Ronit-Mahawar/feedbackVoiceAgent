@@ -1,0 +1,270 @@
+# Interview Guide: Conversational Feedback Voice Agent
+
+This is a living document, updated each phase. Use it to rehearse explaining the project end to end.
+
+---
+
+## 1. The 30-second pitch
+
+> "I built a voice agent that calls customers for product feedback and has a *real conversation*
+> instead of reading a questionnaire. It supports English and Hinglish. The live agent focuses
+> only on talking naturally: it reacts, follows up, and stops when the customer is busy. A separate
+> step afterwards extracts structured feedback from the transcript. The hardest parts were Hinglish
+> speech recognition and keeping response latency under about 800 ms."
+
+## 2. The problem and the core insight
+
+- Most feedback bots feel like a viva: fixed questions, no reaction to the answers.
+- **Insight:** give the agent *goals to learn about*, not *questions to ask*, and keep data
+  extraction out of the live call. The agent can then talk like a person, and we still get
+  structured data (decision.md D5, D7).
+
+## 3. Architecture (target)
+
+```
+Customer DB → start call (browser WebRTC now, Twilio later)
+  → Pipecat pipeline: audio → VAD/turn detection → STT → Claude Haiku (goal prompt + tools) → TTS → audio
+  → call ends via tool (end_call / schedule_callback / escalate_to_human)
+  → transcript → Claude Sonnet extraction (JSON schema) → SQLite → dashboard
+```
+
+Latency budget: STT ~200 ms + LLM first token ~300–400 ms + TTS first audio ~150 ms ≈ **< 800 ms**.
+
+## 4. Phase log
+
+### Phase 0: provider spike
+
+**Goal:** pick STT and TTS providers that handle Hinglish, based on measurements rather than guesses.
+
+**What's in `spike/`:**
+| File | What it does |
+|---|---|
+| `testset.json` | 12 utterances: English, Hindi, Hinglish, names/numbers, all things a feedback call would contain |
+| `tts_bench.py` | Time-to-first-audio and total time for Cartesia / ElevenLabs / Sarvam; saves WAVs to listen to |
+| `record.py` | Records *your* voice for each sentence (press Enter to start/stop) |
+| `stt_bench.py` | Runs Deepgram + 3 Sarvam modes on clean and phone-quality audio; strict / loose WER + optional Claude judge |
+| `common.py` | Audio conversion (ffmpeg), the phone simulation, the Hinglish-aware WER scorer |
+
+**How to run:**
+```bash
+cp .env.example .env        # add the keys you have; providers without keys are skipped
+uv sync
+uv run python spike/tts_bench.py --runs 2
+uv run python spike/record.py --speaker me
+uv run python spike/stt_bench.py --judge
+```
+Results go to `spike/results/*.json`, with a summary table printed to the terminal.
+
+**How to read the results:**
+- TTS: compare **warm p50 time-to-first-audio** (the first run includes TLS setup, so it's excluded), then *listen* to the `mx_*` clips. Naturalness can't be measured with a number.
+- STT: compare **loose WER on Hinglish + phone audio** and the **judge score**. Pay special attention to negations and numbers ("nahi", "das baje"), because those flip the meaning.
+
+
+### Phase 1: live voice loop
+
+**Goal:** talk to the agent through a browser mic in English or Hinglish, with interruptions working and latency measured.
+
+**What's in `agent/`:**
+| File | What it does |
+|---|---|
+| `bot.py` | Builds the pipeline, greets on connect, saves the transcript, logs latency per turn |
+| `services.py` | Env-driven STT/TTS/LLM factories plus a startup check for keys |
+| `prompts.py` | Voice rules (short replies, mirror the customer's language, romanized Hindi) and a minimal Phase 1 persona |
+
+**The pipeline (say this in interviews):**
+```
+transport.input()   browser mic audio over WebRTC
+→ STT               streaming speech-to-text (Deepgram Nova-3, language=multi)
+→ user aggregator   Silero VAD + Smart Turn v3 decide when the user's turn starts and ends
+→ LLM               Claude Haiku 5.5, low effort, streaming tokens
+→ TTS               starts speaking on the first sentence, before the reply has finished generating
+→ transport.output()
+→ assistant aggregator  records what was *actually spoken* (cut short on barge-in)
+```
+- **Barge-in:** when VAD detects the user speaking, Pipecat sends an interruption that flushes the LLM and TTS and stops audio playback.
+- **Why the assistant aggregator comes after the output:** if the customer interrupts, the transcript stores only what they *heard*, not the full reply the LLM wrote. Extraction (Phase 3) should never credit the agent with words the customer didn't hear.
+
+**How to run:**
+```bash
+uv run python agent/bot.py
+```
+Then open **http://localhost:7860** in Chrome (not an embedded preview, which blocks the mic), click **Connect**, and talk.
+Each call writes `calls/<id>/transcript.json` and `calls/<id>/latency.jsonl`.
+
+### Phase 2: conversation design
+
+**Goal:** make it *feel* like a conversation (the original requirement) while still covering the useful topics, and handle the situations real calls throw at you.
+
+**What changed:**
+| File | What it does |
+|---|---|
+| `data/customers.json` | 4 seed customers: a late delivery (c001), a resolved ticket (c002), an open complaint (c003), no consent (c004) |
+| `agent/prompts.py` | Goal-based prompt: *topics to learn about*, not questions; situation playbook; voice rules; scripted opener |
+| `agent/call.py` | `CallState` plus the 3 tools and `run_tool()`, shared by voice and text |
+| `agent/bot.py` | Tools wired in, scripted opener, silence and time-limit guards, `END` on provider failure |
+| `agent/textchat.py` | The same conversation in a terminal: no mic, no STT/TTS keys needed |
+
+**How the prompt avoids the "viva" feel (explain this in interviews):**
+1. **Topics, not questions.** "Learn how delivery went" rather than "Q3: rate the delivery 1–10".
+2. **Follow the thread.** "it's good but a bit noisy" → ask about the noise, don't jump to the next topic.
+3. **React before asking**, one question per turn, 1–2 sentences.
+4. **Use what we know.** The customer's facts are in the prompt, so the agent can say "it came a bit late, right?"
+5. **Permission to skip.** Covering 3 topics well is explicitly better than rushing through 6.
+6. **Extraction happens after the call**, so the agent never needs to "fill a field".
+
+**How to try it (only needs `ANTHROPIC_API_KEY`):**
+```bash
+uv run python agent/textchat.py --customer c001
+```
+Try these:
+- c001 in Hinglish ("haan, blender accha hai but thoda late aaya")
+- "I'm driving right now" → should offer a callback
+- c003: "the iron is still leaking and nobody replied!" → should escalate and give a ticket number
+- "are you a bot?" → should say yes honestly
+- `--customer c004` → refused (no consent)
+
+### Phase 3: extraction and storage
+
+**Goal:** turn every call into structured, trustworthy feedback in a database, without the live agent ever filling a form.
+
+**Flow after a call ends:**
+```
+calls/<id>/transcript.json
+→ normalize()        both raw formats → [{speaker, text}]; system notes, thinking, tool payloads removed
+→ upsert call row    outcome, callback time, turns, escalations (always stored, even if extraction fails)
+→ skip?              busy / declined / no response / < 5 customer words → status "skipped", no model call
+→ Sonnet 5.5         structured output validated against the CallFeedback Pydantic schema
+→ verify_quotes()    drop any quote that isn't really in the customer's words
+→ feedback row       status "done"   (on any error: status "failed", retried by the CLI)
+```
+
+**Files:**
+| File | What it does |
+|---|---|
+| `db/database.py` | Schema, auto-seed, all SQL in one place |
+| `extraction/normalize.py` | Canonical turn format |
+| `extraction/schema.py` | `CallFeedback`: what we extract and the rules for each field |
+| `extraction/extract.py` | The Sonnet call and the quote check |
+| `extraction/ingest.py` | The pipeline plus a CLI for retries and backfills |
+| `tests/test_phase3.py` | 11 tests, no API key needed |
+
+**How to run:**
+```bash
+uv run pytest -q
+uv run python agent/textchat.py --customer c001     # chat, then extraction runs automatically
+uv run python -m extraction.ingest                  # retry anything pending/failed
+sqlite3 data/feedback.db "select call_id, overall_sentiment, summary from feedback"
+```
+
+### Phase 4: dashboard (current)
+
+**Goal:** let a product or support person see what customers are saying and what needs action, then drill into any call.
+
+**Pages:**
+- **Overview (`/`):** KPI tiles; sentiment split; sentiment per topic (diverging bars); open issues by category; call outcomes; an "issues to act on" table sorted by severity; recent calls.
+- **Call (`/calls/{id}`):** the transcript as chat bubbles (system and tool events in grey) next to the extracted feedback: summary, topics with verbatim quotes, issues, suggestions, escalations with a Resolve button, and voice latency (median/p90) when `latency.jsonl` exists.
+- **Escalations (`/escalations`):** every ticket the agent raised, open and urgent first.
+- **JSON API:** `/api/overview`, `/api/calls` and `/api/calls/{id}`, built on the same queries.
+
+**Files:** `web/queries.py` (all aggregation in SQL using `json_each`), `web/app.py`, `web/templates/`, `web/static/`, `db/demo.py`, and `tests/test_phase4.py` (6 tests).
+
+**How to run:**
+```bash
+uv run python -m db.demo                                  # build demo data (no keys needed)
+FEEDBACK_DB=data/demo.db uv run python -m web             # http://127.0.0.1:8050
+uv run python -m web                                      # real calls from data/feedback.db
+```
+
+**Checked in the browser:** light and dark mode, hover tooltips, the call page, and phone width (no horizontal scroll).
+
+## 5. Bugs and difficulties (good interview material)
+
+### Bug 1: WER said a perfect transcript was 75% wrong
+- **Symptom:** the reference "delivery thoda late tha but product accha hai" and the transcript
+  "Delivery थोड़ा late था but product अच्छा है" scored WER 0.75, even though every word was correct.
+- **Cause:** WER compares strings. Hinglish STT often writes Hindi words in Devanagari and English words in Latin.
+- **Fix:** a "loose" scorer that transliterates Devanagari → Latin and folds spelling variants. Score: 0.75 → 0.0.
+- **Lesson:** an off-the-shelf metric can be wrong for your domain. Test the test.
+
+### Bug 2: the transliteration library produced junk characters
+- **Symptom:** `थोड़ा` → `thoR3A`; `प्रॉब्लम` split into two words, `pr blam`.
+- **Cause:** the Harvard-Kyoto scheme has no clean mapping for the nukta (`ड़`) or the English-loan vowel `ॉ`, so they came out as stray symbols.
+- **Fix:** normalize those characters *before* transliterating (`ड़→ड`, `ॉ→ो`, drop the nasal marks).
+- **Detail that mattered:** I first mapped `ड़→र` (linguistically closer), but everyday Hinglish writes it
+  as "d" ("thoda"), so it still mismatched. **Match how users actually type, not the linguistics.**
+
+### Bug 3: nasal endings
+- `nahi` vs `nahin` vs `नहीं`, and `main` vs `मैं`: the same word spelled three ways. Fixed by folding a trailing vowel+n.
+- **Known tradeoff:** "then" and "the" now fold together. Accepted, because the LLM judge catches meaning-level errors.
+
+### Difficulty: an unsolved blind spot
+- English loanwords written in Devanagari ("प्रोडक्ट" for "product") can't be matched by spelling rules.
+  This is why a meaning-based LLM judge exists alongside WER.
+
+
+### Bug 4: "Agent CONNECTED" while the bot was dead
+- **Symptom:** with a missing API key, the playground still showed *Client ready / Agent connected*. Nothing would ever answer.
+- **Cause:** the WebRTC connection completes first, then the bot runs in a background task. The missing-key exception was raised there and only logged on the server, so the UI never learned about it.
+- **Fix:** `check_env()` runs at startup and refuses to start the server with a list of the missing variables.
+- **Lesson:** in async and real-time systems, failures in background tasks are silent by default. Fail fast at the boundary you control.
+
+### Difficulty: framework API drift (Pipecat 1.x)
+- Most tutorials use `PipelineTask`, `PipelineRunner` and `EndTaskFrame`. In Pipecat 1.17 these are deprecated aliases for `PipelineWorker`, `WorkerRunner` and `EndWorkerFrame`, and services take a `Settings(...)` object.
+- **Approach:** I read the *installed* source instead of blog posts, then constructed all 6 provider combinations with `-W error::DeprecationWarning` so any deprecated call fails the smoke test.
+
+### Bug 5: a dead provider meant a silent call, not a hang-up
+- **Symptom:** with a bad Deepgram or Cartesia key, Pipecat logged "can no longer do its job", but the call stayed open. A real customer would hear nothing and keep saying "hello?".
+- **Cause:** `PipelineWorker`'s default `processor_unusable_policy` is `CONTINUE`, which makes sense for apps that fail over to another provider, but not for ours.
+- **Fix:** `ProcessorUnusablePolicy.END`. Tested with fake keys: the call now ends about 5 s after the failure, the transcript is saved with outcome `technical_failure`, and the browser shows Disconnected.
+- **Lesson:** check every framework default against the worst experience it can cause the *end user*.
+
+### Resolved: the greeting instruction was stored as something the customer said
+- **Root cause, found while reading the source:** Pipecat's Anthropic adapter converts every `system`/`developer` message in the context to role `user`, because Anthropic only accepts system text in the top-level `system` field. So *any* mid-call instruction looks like customer speech to the model, and in the transcript.
+- **Fix:** a scripted opener (no instruction needed), and all system notes are wrapped in `[square brackets]`, which the prompt says are never customer speech. Extraction (Phase 3) can filter on the same convention.
+
+### Bug 6: text and voice transcripts had different shapes
+- **Symptom:** while writing the normalizer I noticed that text-harness transcripts ended at the `end_call` tool result, with no goodbye, while voice transcripts included it.
+- **Cause:** the voice bot speaks the goodbye through TTS, and Pipecat appends spoken text to the context. The text harness only *printed* it.
+- **Fix:** the harness now appends the goodbye as an assistant message. **Lesson:** when two code paths are meant to be "the same", diff what they *produce*, not just the code.
+
+### Designed against: non-customer text being labelled as customer speech
+- Three things are stored with role `user` but aren't the customer: bracketed system notes (D18), Anthropic `tool_result` blocks, and Pipecat's async tool notes (role `developer`, converted to user for Claude).
+- If any of them reached the extractor as `CUSTOMER:`, Sonnet could quote `{"status": "hanging_up"}` as feedback. The normalizer filters all three, and tests check each case.
+
+### Designed against: hallucinated quotes
+- Structured outputs guarantee valid JSON, not true JSON. `verify_quotes()` removes any quote that isn't in the customer's words. The test includes an invented quote *and* one taken from the agent's own words; both are dropped.
+
+### Bug 7: "my route returns 404", but it wasn't my server
+- **Symptom:** `/` returned `{"detail":"Not Found"}` in the browser, even though the same route passed in tests.
+- **Cause:** port 8000 was already used by another local app. Uvicorn logged "address already in use" and **exited**, but the URL kept answering from the *other* app, whose 404 looked exactly like a FastAPI routing bug in mine.
+- **Fix:** default port 8050, and `python -m web` checks whether the port is free *before* starting, exiting with a clear message if not.
+- **Lesson:** when the tests pass but the browser disagrees, check **which process** is answering before debugging the code.
+
+### Small catches while building
+- **Template name clash:** the overview passed a `sentiment` list *and* imported a `sentiment()` macro, so one would have hidden the other. Caught by reading the template before running it; renamed to `sentiment_parts`.
+- **Invalid dependency extra:** `pipecat-ai[local-smart-turn-v3]` doesn't exist (uv warned). Smart Turn v3 ships in the core package, so the extra was removed and the import checked.
+- **Honest denominators:** the first draft showed "Average rating 7.7" with no context. Only 3 of 8 customers actually *said* a number (D23), so the tile now says "stated in 3 calls". "Would recommend 80%" likewise says "of 5 who were asked".
+
+## 6. Likely interview questions (with answers so far)
+
+- **Why not just use Vapi/Retell?** Black box, cost per minute, and I couldn't explain or tune the latency. (D1)
+- **Why two different Claude models?** The live loop is latency-bound, so it uses Haiku. Extraction is accuracy-bound and runs offline, so it uses Sonnet. (D3)
+- **How did you pick STT for Hinglish?** I built a benchmark with three metrics, because WER alone misjudges mixed-script output. I tested on my own voice *and* on phone-degraded audio. (D12, D13)
+- **Why test on phone-quality audio during a browser phase?** 8 kHz μ-law loses a lot of information, so a provider that wins on clean audio can lose on calls. (D13)
+- **How do you handle the customer interrupting?** VAD triggers an interruption that flushes the LLM and TTS. The context only keeps what was actually spoken. (D17)
+- **Why not just turn thinking off for speed?** With thinking off, Haiku 5.5 narrates its tool decisions, which in voice means saying them aloud. Low effort is nearly as fast without that problem. (D16)
+- **How do you know your latency?** Every turn logs voice-to-voice time plus a per-stage breakdown (STT, turn detection, LLM TTFB, TTS TTFB) to `latency.jsonl`. (D17)
+- **How do you stop it feeling like a survey?** Goals instead of questions, follow-the-thread rules, customer facts in the prompt, and extraction moved out of the live call. (D5, D7)
+- **Why is the first line scripted?** The AI and recording disclosure must be said word for word every time, and it plays with zero LLM latency. (D18)
+- **How does the call end?** `end_call` carries the goodbye text; the handler speaks it, skips another LLM turn, and ends the pipeline after the audio drains. (D19)
+- **What if the customer goes silent or the line drops?** One gentle check-in, then a scripted goodbye. There's also a 4-minute nudge and a 6-minute hard stop. (D20)
+- **How do you test conversation quality without phone calls?** A text harness that shares the exact prompt, tools and state code with the voice bot. (D21)
+- **How do you make sure extracted feedback is accurate?** A schema where "unknown" is a valid answer, ratings only when the customer said a number, a verbatim check on every quote, and a `dropped_quotes` metric to watch for drift. (D23)
+- **What happens if extraction fails?** The call is stored first; extraction status becomes `failed`, and the CLI retries it. The model call never runs inside a DB transaction. (D25)
+- **Why not normalize topics into their own table?** They're always read with their call; JSON columns plus `json_each` are enough at this scale, and the data layer is isolated if that changes. (D25)
+- **How do you test LLM pipelines without calling the LLM?** Dependency-inject the model call and test everything around it deterministically. Model *quality* is a separate, eval-based question. (D27)
+- **Why server-rendered and not React?** It's a read-mostly internal tool. Jinja keeps it to one language with no build step, and the JSON API sits on the same queries if a SPA is ever needed. (D28)
+- **How did you choose the charts?** By the job each one does: KPI tiles for single numbers, a segmented bar for one split, diverging bars for sentiment per topic, ranked bars for comparisons, a table for things to act on. Colors come from a validated palette, with labels, tooltips and table views so color is never the only channel. (D30)
+- **Any security concerns in a dashboard?** Customer speech is untrusted input: autoescaping plus a test with XSS payloads. It's bound to localhost because there's no auth, and the resolve redirect is same-origin only. (D28, D31)
+- **How do you demo without real calls?** A separate, clearly labelled demo database whose quotes pass the same verbatim check as real extractions. (D29)
+- **What would you do differently at scale?** Postgres instead of SQLite, login and CSRF on the dashboard, streaming STT benchmarks, and more speakers in the test set (accents, noise).
