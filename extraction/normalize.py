@@ -58,6 +58,10 @@ def normalize(messages: list[dict]) -> list[dict]:
             turns.append({"speaker": speaker, "text": text})
 
     for m in messages:
+        if not isinstance(m, dict):
+            # Provider-specific entries (e.g. a stringified Gemini thought signature in calls
+            # saved before the bot filtered them) are bookkeeping, never conversation.
+            continue
         role = m.get("role")
         content = m.get("content")
         if role in ("system", "developer"):

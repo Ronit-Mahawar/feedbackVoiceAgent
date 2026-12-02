@@ -22,6 +22,8 @@ from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from call import TOOLS, CallState, NotCallable, load_customer, run_tool  # noqa: E402
+from system_notes import strip_system_notes  # noqa: E402
+from goodbye import looks_like_goodbye  # noqa: E402
 from prompts import CALL_CONNECTED, build_system_prompt, opener  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -168,8 +170,12 @@ class TextCall:
             pending = None
             self.latencies_ms.append(round((time.perf_counter() - t0) * 1000))
             for t in texts:
-                speak(t)
+                speak(strip_system_notes(t))  # same guard as the voice bot (D34)
             if not calls:
+                if texts and looks_like_goodbye(texts[-1]) and not self.state.ended:
+                    # Text has no silence to wait for: just flag what the voice bot would do (D35).
+                    print("   \033[33m⚠ goodbye without end_call: the voice bot would hang up "
+                          "after 3 s of silence\033[0m")
                 return
             results = []
             for cid, name, args in calls:

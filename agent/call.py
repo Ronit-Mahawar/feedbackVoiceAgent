@@ -38,6 +38,7 @@ class CallState:
     escalations: list[dict] = field(default_factory=list)
     ended: bool = False
     goodbye: str | None = None
+    ended_by: str | None = None           # end_call | goodbye_detector | a guard's outcome (D35)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -67,7 +68,8 @@ TOOLS = [
         "name": "schedule_callback",
         "description": (
             "Record a time the customer asked to be called back. Use the customer's own words for the "
-            "time (e.g. 'tomorrow 10am', 'kal shaam 6 baje'). Afterwards confirm it and end the call."
+            "time (e.g. 'tomorrow 10am', 'kal shaam 6 baje'). Afterwards call end_call and confirm the "
+            "time inside its goodbye."
         ),
         "properties": {"when": {"type": "string"}},
         "required": ["when"],
@@ -77,7 +79,8 @@ TOOLS = [
         "description": (
             "Create a ticket for a human support agent. Use for unresolved complaints, refund/replacement "
             "requests, safety issues, or an upset customer. Afterwards tell the customer someone from the "
-            "support team will contact them, and give them the ticket number."
+            "support team will contact them, give them the ticket number, and follow the `next` field "
+            "of the result."
         ),
         "properties": {
             "issue": {"type": "string", "description": "One-sentence summary of the problem, in English."},
@@ -89,20 +92,39 @@ TOOLS = [
 ]
 
 
+_DIGIT_WORDS = "zero one two three four five six seven eight nine".split()
+
+
+def say_digits(number: str) -> str:
+    """'1015' -> 'one zero one five', so TTS (and the model) read it digit by digit."""
+    return " ".join(_DIGIT_WORDS[int(d)] for d in number)
+
+
 def run_tool(state: CallState, name: str, args: dict) -> dict:
     """Apply a tool call to the call state and return the result the LLM sees."""
     if name == "end_call":
         state.outcome = args["reason"]
         state.goodbye = args["goodbye"]
         state.ended = True
+        state.ended_by = "end_call"
         return {"status": "hanging_up"}
     if name == "schedule_callback":
         state.callback_time = args["when"]
-        return {"status": "scheduled", "when": args["when"]}
+        return {"status": "scheduled", "when": args["when"],
+                # Reminder at the moment of decision: the first voice call wrote its goodbye as
+                # plain text and never hung up (D34).
+                "next": "Call end_call now and confirm the callback time inside its goodbye. "
+                        "Never write a goodbye as plain text."}
     if name == "escalate_to_human":
         ticket = f"ESC-{random.randint(1000, 9999)}"
         state.escalations.append({**args, "ticket": ticket})
-        # Spell the digits out so TTS reads "four two one seven", not "four thousand...".
-        return {"status": "ticket_created", "ticket_id": ticket,
-                "say_ticket_as": " ".join(ticket.split("-")[1])}
+        # The model only sees the number already written as words. Given "1 0 1 5" it applied
+        # the "write numbers as words" voice rule itself and said "ten one five" (D34).
+        return {"status": "ticket_created",
+                "ticket_number": say_digits(ticket.split("-")[1]),
+                "next": ("Tell the customer the ticket number exactly as written in ticket_number and "
+                         "that the support team will contact them. Then, if they are calm, carry on "
+                         "with the feedback on a topic they haven't covered yet. If they are upset or "
+                         "want to stop, call end_call with your goodbye. Never write a goodbye as "
+                         "plain text.")}
     return {"error": f"unknown tool {name}"}

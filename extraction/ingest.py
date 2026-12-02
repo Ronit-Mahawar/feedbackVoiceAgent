@@ -59,11 +59,13 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
     # Model call happens outside the DB transaction - don't hold a write lock for ~10 s.
     try:
         if extractor is None:
-            from extraction.extract import extract as extractor_fn, model_name
-            MODEL = model_name()
+            # Falls back to other models when the primary is overloaded (D35); MODEL is
+            # whichever one actually answered.
+            from extraction.extract import extract_with_fallback
+            fb, MODEL = extract_with_fallback(turns, customer)
         else:
-            extractor_fn, MODEL = extractor, getattr(extractor, "model", "injected")
-        fb = extractor_fn(turns, customer)
+            MODEL = getattr(extractor, "model", "injected")
+            fb = extractor(turns, customer)
         from extraction.extract import verify_quotes
         dropped = verify_quotes(fb, turns)
         data = fb.model_dump()
@@ -77,7 +79,7 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
     with connect() as conn:
         save_feedback(conn, call_id, data, MODEL, dropped)
         set_extraction_status(conn, call_id, "done")
-    return {"call_id": call_id, "status": "done", "sentiment": data["overall_sentiment"],
+    return {"call_id": call_id, "status": "done", "model": MODEL, "sentiment": data["overall_sentiment"],
             "issues": len(data["issues"]), "dropped_quotes": dropped}
 
 

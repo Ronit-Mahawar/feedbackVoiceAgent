@@ -20,6 +20,12 @@ DEFAULT_MODELS = {
 }
 _OVERRIDE = {"live": "LIVE_MODEL", "extraction": "EXTRACTION_MODEL", "judge": "JUDGE_MODEL"}
 
+# Tried in order when the role's model is overloaded (D35). Strongest first; the live model
+# is the last resort. EXTRACTION_FALLBACK_MODELS (comma-separated, may be empty) overrides.
+FALLBACK_MODELS = {
+    "extraction": {"anthropic": [], "gemini": ["gemini-3.6-flash", "gemini-3.5-flash-lite"]},
+}
+
 
 def provider() -> str:
     p = os.getenv("LLM_PROVIDER", "anthropic").strip().lower()
@@ -38,3 +44,17 @@ def api_key() -> str | None:
 
 def model(role: str) -> str:
     return os.getenv(_OVERRIDE[role]) or DEFAULT_MODELS[role][provider()]
+
+
+def model_chain(role: str) -> list[str]:
+    """The role's model followed by its fallbacks, without duplicates."""
+    env = os.getenv(f"{role.upper()}_FALLBACK_MODELS")
+    if env is not None:
+        fallbacks = [m.strip() for m in env.split(",") if m.strip()]
+    else:
+        fallbacks = FALLBACK_MODELS.get(role, {}).get(provider(), [])
+    chain = []
+    for m in [model(role), *fallbacks]:
+        if m not in chain:
+            chain.append(m)
+    return chain

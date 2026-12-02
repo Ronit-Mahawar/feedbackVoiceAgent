@@ -433,3 +433,113 @@ Transcripts, summaries and quotes come from customers (via STT) or from an LLM r
 - **Only the first follow-up is tested.** Whether the agent eventually moves on, rather than turning into an interrogation, is not measured yet.
 - **Reply length:** many replies run to 3 sentences against the "1–2" rule. That was true before the change too.
 - One reply asserted "this is a common issue". That's a small invented claim, not covered by the eval.
+
+---
+
+## D34. Fixes from the first real voice call (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-01.
+
+**Context:** the first browser voice call (Sarvam STT + Gemini 3.5 Flash-Lite + Sarvam TTS, call `20261201-152957`) worked end to end but exposed four bugs. Bug 1 (extraction crash, guide.md Bug 8) was mechanical. The other three were design choices:
+
+| Bug | Options considered | Chosen |
+|---|---|---|
+| Agent spoke a system note: "[The customer's reply was cut off or unclear]" | Code filter before TTS · filter + new note format · stronger prompt rule | **Code filter before TTS** |
+| Ticket 1015 spoken as "ten one five" | Code speaks the number via TTS · tool returns the number already as words | **Pre-written words in the tool result** |
+| Goodbye written as plain text; `end_call` never called, line left open | Prompt + tool-result reminder · prompt only · also a code goodbye detector | **Prompt + tool-result reminder** |
+| After escalating, should the call continue? | Continue if calm · always wrap up · leave to the model | **Continue if calm** |
+
+**How it's built:**
+- **System notes:** `agent/system_notes.py`. `SystemNoteFilter` (an `LLMTextProcessor` between the LLM and TTS) removes anything between `[` and `]`. Its rewrite reaches TTS *and* the context, so the saved transcript matches what the customer heard. It remembers an open `[` across sentence chunks (notes can contain a full stop) and resets at the end of each reply and on interruption, so an unclosed bracket can't mute the next reply. Each removal is logged as a warning, so we can count how often the model does it. The text harness applies the same function to what it prints.
+- **Ticket number:** `escalate_to_human` returns `ticket_number: "one zero one five"` and no digits at all. The root cause was a conflict: the voice rules say "write numbers as words", so given "1 0 1 5" the model converted it itself, wrongly.
+- **Hanging up:** the prompt now says `end_call` is the only way to hang up and that a plain-text goodbye leaves the customer in silence. The `escalate_to_human` and `schedule_callback` results carry a `next` field restating it at the moment the model decides. The existing silence guard (D20) remains the backstop.
+- **After escalation:** give the ticket number, then continue on an uncovered topic if the customer is calm; end the call if they're upset or want to stop.
+
+**Checked:** 8 new tests (`tests/test_first_call_fixes.py`), including the filter running inside a Pipecat test pipeline. Two scripted Gemini text calls: the ticket was spoken as "three five five six", the agent carried on with feedback after escalating, and "bye" triggered `end_call` both times.
+
+**Tradeoffs / to validate:**
+- The model still *writes* notes sometimes; we only stop them being heard. A rising count of the filter's warnings would mean the prompt or the note convention needs work.
+- Bugs 3 and 4 are still model-dependent. Confirm them on the next voice call.
+- **New quirk seen in text:** the agent said "main ticket create kar deti hoon" one turn *before* it called the tool. If the customer had hung up in between, no ticket would exist.
+- A brackets-only filter would also drop a legitimate "[" in speech. None is expected in a voice reply.
+
+---
+
+## D35. Goodbye backstop and extraction fallback (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-01.
+
+**Context:** the second voice call (`20261201-164209`) showed the D34 prompt + tool-result fix for hanging up doesn't cover the common case. With no tool called earlier, the agent again wrote "Baaki time dene ke liye shukriya, have a nice day!" as plain text, the line stayed open, and the customer heard two goodbyes. Separately, `gemini-3.8-flash` returned 503 for over an hour, so neither voice call could be extracted. A check showed `gemini-3.6-flash` was also 503 and only `gemini-3.5-flash-lite` answered.
+
+| Question | Options considered | Chosen |
+|---|---|---|
+| Catch a goodbye without `end_call` | Detector + short silence wait · detector + immediate hang-up · LLM classifier · stronger live model | **Detector + short silence wait** |
+| Extraction when the model is overloaded | Automatic fallback · one-off env override · wait · change the default | **Automatic fallback** |
+| Fallback chain after `gemini-3.8-flash` | 3.6-flash then Flash-Lite · 3.6-flash only · Flash-Lite plus later re-extraction | **3.6-flash, then 3.5-flash-lite** |
+
+**How it's built:**
+- **Goodbye backstop:** `agent/goodbye.py` checks the last two sentences of each finished reply for farewell phrases in English and romanized Hinglish. A reply ending in "?" never counts. On a match with no `end_call`, the bot waits `GOODBYE_WAIT_SECS = 3`. If the customer stays silent, it ends the call without speaking again (outcome `completed`). If they start speaking, the wait is cancelled and the call continues. A false match therefore costs a 3-second pause, never a dropped customer. A missed match still falls back to the D20 silence guard.
+- **`ended_by`** is now saved in the call state (`end_call`, `goodbye_detector`, or a guard's outcome), so we can measure how often the model needs the backstop. If that share stays high, the live model or prompt needs work.
+- **Extraction fallback:** `extract_with_fallback()` tries the primary model, retries it once after 5 s, then tries each fallback in `llm_provider.FALLBACK_MODELS` once (`EXTRACTION_FALLBACK_MODELS` overrides; an empty value disables fallbacks). Only overload codes (429, 503, 529) fall through. Refusals, truncation and schema errors are raised as before, because another model would likely repeat them and falling back would hide a real problem. The model that actually answered is stored in `feedback.model`.
+
+**Checked:** 17 new tests (`tests/test_goodbye_and_fallback.py`), including both real missed goodbyes as positive cases and near-misses like "shukriya batane ke liye" as negatives. Extraction ran for both voice calls: the first recovered on the primary's retry, so no fallback was used yet.
+
+**Tradeoffs / to validate:**
+- **The keyword list needs upkeep:** a farewell phrased in a way the list doesn't cover is missed. Every detector hit is logged, so new misses can be added from real calls.
+- **Flash-Lite as last resort:** its rows are lower quality and aren't re-extracted automatically. Query `feedback.model` to find and re-run them if needed.
+- **The Google SDK retries 503s internally,** so one overloaded attempt can take a while before the fallback starts. Not tuned yet.
+- **Timing of the 3 s wait:** it starts when the reply's end reaches the assistant aggregator (after the output transport), roughly when the audio finishes. Confirm on a voice call that the hang-up never cuts off the goodbye.
+
+## D36. Strip the agent's notes in any bracket, not just square ones (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-02.
+
+**Context:** on the third voice call (`20261201-192438`) the agent twice started a reply with a note to itself, and TTS read it aloud: `*(Note: The customer made a joke ... so I should respond playfully/warmly ...)*` and `*(The customer was cut off or stopped mid-sentence.)*`. Each time the note came first, then a blank line, then the real reply. The D34 filter only removed `[square brackets]`, so this got through with no warning logged. The likely cause is that Flash-Lite runs with `thinking_level: minimal`, so when it needs to reason it does so in the reply text.
+
+| Question | Options considered | Chosen |
+|---|---|---|
+| Stop notes being spoken | A. widen the code filter · B. drop a leading third-person paragraph · C. raise `thinking_level` to `low` · D. prompt rule only | **A only** |
+
+**Why A only:** it adds no delay and covers the exact text spoken on call 3. C goes after the cause but would slow every reply, which already take about 1.6 s against an 800 ms target, so it was skipped rather than measured. B holds back the start of every reply and works by guessing. D failed for brackets on call 1.
+
+**How it's built:** `agent/system_notes.py` now removes:
+- anything between `[` and `]` or `(` and `)`, nested brackets included;
+- a line starting with `Note:`, up to the end of that line ("Please note: ..." mid-sentence is kept);
+- stray `*` (markdown emphasis), keeping the word ("*bilkul*" becomes "bilkul").
+
+Removed text is logged as `Dropped system-note text`. The stripper still tracks note state across sentence chunks and resets at the end of every reply and on interruption.
+
+**Checked:** 14 new tests (`tests/test_note_filter_d36.py`). Both call-3 replies are streamed through the real sentence aggregator at token sizes of 1 to 40 characters, and only the real reply comes out. 66 tests pass in total.
+
+**Tradeoffs / to validate:**
+- **Only known formats are caught.** A new one, such as `Thought: ...` with no brackets, will still be spoken. Watch for third-person text ("The customer ...") in saved transcripts.
+- **Real speech in round brackets is dropped,** for example "(around ten minutes)". The prompt already bans symbols, and every removal is logged.
+- **A `Note:` line with no newline mutes the rest of that reply.** The customer would hear silence for one turn, and the silence guard (D20) would follow up.
+
+**Also from call 3:** the agent hung up with `end_call` itself (`ended_by: end_call`), so the D35 goodbye backstop is still untested on a voice call. The extraction fallback was used for the first time: 3.8-flash and 3.6-flash both returned 503, and `gemini-3.5-flash-lite` produced the row about 38 s after hang-up.
+
+**Open (not decided yet):** whether complaints about staff behaviour, such as a rude delivery person, should be escalated. The prompt doesn't escalate them today; extraction records them as a delivery issue.
+
+## D37. Campaigns set by the business, not hardcoded for Acme (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-02. Not built yet.
+
+**Context:** after call 3 the question came up whether a rude delivery person should be escalated. Ronit pointed out that this is not ours to hardcode: the business running the calls should decide what it wants to learn and what counts as urgent. Three things were written for one company: the topic list in `agent/prompts.py`, the escalation rules in the same prompt, and the topic and issue categories in `extraction/schema.py` that the dashboard groups by.
+
+| Question | Options considered | Chosen |
+|---|---|---|
+| How the business sets it up | config file · dashboard settings page · plain-language brief turned into rules by an LLM · not now | **Dashboard settings page** |
+| Safety escalation | fixed safety base always on · fully configurable | **Fixed safety base** (fire, shocks, burns, injury; shown read-only) |
+| Scope | one settings set for the app · multiple campaigns | **Multiple campaigns**, each with its own settings and customers |
+| Editing settings | save a new read-only version · edit in place | **New version on every save**; each call stores the version it used |
+| Enforcing the business's triggers | live only · live + post-call check | **Live + post-call check**: extraction opens a ticket for a trigger the agent missed |
+| Limits on the business's text | cap 6 · cap 4 · no limits | **Max 4 topics, short fields**, no free-form instructions box |
+
+**Planned build (defaults, open to change before building):**
+- **Data:** a `campaigns` table, and a `campaign_versions` table (company name, agent name, up to 4 topics as name + "what to learn", escalation triggers as description + normal/urgent), where rows are never edited. Customers belong to a campaign. Calls store `campaign_id` and `campaign_version`. Escalations store their source (`live` or `post_call`) and which trigger they matched.
+- **Existing data:** becomes campaign "Acme blender feedback", version 1, with today's topics, so old calls and the dashboard keep working.
+- **Bot:** loads the customer's campaign and its latest version when the call starts, and keeps that version for the whole call. The business's text goes into its own clearly marked section of the prompt. The safety base and all voice and behaviour rules stay in code.
+- **Extraction:** the topic list is built per call from that version's topics plus "other". Issues are tagged with the same topics instead of the fixed categories. A new `triggers_hit` field lists matched triggers, each with a verbatim quote checked like other quotes (D23). A trigger hit with no live escalation creates a `post_call` ticket.
+- **Dashboard:** a Campaigns page to create a campaign, edit it (which saves a new version) and see version history, with limits checked on the server. The overview and calls can be filtered by campaign, and topic counts are per version.
+
+**Resolves:** the open question in D36. Whether a rude delivery person is escalated is now each campaign's own trigger.

@@ -23,6 +23,8 @@ from call import TOOLS, CallState, NotCallable, load_customer, run_tool  # noqa:
 from prompts import (CALL_CONNECTED, IDLE_NUDGE, NO_RESPONSE_GOODBYE, TIME_UP,  # noqa: E402
                      build_system_prompt, opener)
 from services import check_env, make_llm, make_stt, make_tts  # noqa: E402
+from system_notes import SystemNoteFilter  # noqa: E402
+from goodbye import looks_like_goodbye  # noqa: E402
 
 from extraction.ingest import ingest_call  # noqa: E402  (ROOT is on sys.path via call.py)
 
@@ -36,7 +38,7 @@ from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver  
 from pipecat.pipeline.pipeline import Pipeline  # noqa: E402
 from pipecat.pipeline.worker import (PipelineParams, PipelineWorker,  # noqa: E402
                                      ProcessorUnusablePolicy)
-from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
+from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage  # noqa: E402
 from pipecat.processors.aggregators.llm_response_universal import (  # noqa: E402
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
@@ -51,6 +53,7 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env", override=True)
 
 IDLE_SECS = 10          # silence before we check "are you still there?"
+GOODBYE_WAIT_SECS = 3   # after a goodbye spoken without end_call, silence this long hangs up (D35)
 SOFT_LIMIT_SECS = 240   # nudge the agent to wrap up
 HARD_LIMIT_SECS = 360   # end no matter what
 
@@ -83,7 +86,10 @@ class CallLog:
             "customer_id": state.customer["id"],
             "duration_s": round(time.time() - self.started),
             "state": state.to_dict(),
-            "messages": context.get_messages(),
+            # Drop provider-specific entries (Gemini thought signatures): they're opaque bytes
+            # for continuing a Gemini session, not conversation, and default=str would
+            # otherwise save them as strings the normalizer can't read (guide.md, Bug 8).
+            "messages": [m for m in context.get_messages() if not isinstance(m, LLMSpecificMessage)],
         }, indent=2, ensure_ascii=False, default=str))
         logger.info(f"Saved {self.dir}")
 
@@ -113,9 +119,11 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         ),
     )
     user_agg = aggregators.user()
+    assistant_agg = aggregators.assistant()
 
-    pipeline = Pipeline([transport.input(), stt, user_agg, llm, tts,
-                         transport.output(), aggregators.assistant()])
+    # SystemNoteFilter: strips any "[...]" note the LLM writes before TTS and the context see it (D34).
+    pipeline = Pipeline([transport.input(), stt, user_agg, llm, SystemNoteFilter(), tts,
+                         transport.output(), assistant_agg])
 
     latency = UserBotLatencyObserver()
     worker = PipelineWorker(pipeline,
@@ -144,6 +152,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         if state.ended:
             return
         state.ended, state.outcome, state.goodbye = True, outcome, goodbye
+        state.ended_by = outcome
         await worker.queue_frames([TTSSpeakFrame(goodbye), EndFrame()])
 
     # ---------- silence + call length ----------
@@ -196,9 +205,38 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         await worker.queue_frames([TTSSpeakFrame(opener(customer))])
         timer = asyncio.create_task(call_timer())
 
+    # ---------- goodbye without end_call (D35) ----------
+    goodbye_wait: asyncio.Task | None = None
+
+    @assistant_agg.event_handler("on_assistant_turn_stopped")
+    async def _on_agent_turn(_agg, message):
+        nonlocal goodbye_wait
+        text = message.content or ""
+        if state.ended or message.interrupted or not looks_like_goodbye(text):
+            return
+        logger.warning(f"Goodbye spoken without end_call; hanging up after {GOODBYE_WAIT_SECS}s of silence: {text!r}")
+        goodbye_wait = asyncio.create_task(_hang_up_if_silent(text))
+
+    async def _hang_up_if_silent(text: str):
+        await asyncio.sleep(GOODBYE_WAIT_SECS)
+        if state.ended:
+            return
+        # The goodbye was already spoken, so end without saying anything more.
+        state.ended, state.outcome, state.goodbye = True, "completed", text
+        state.ended_by = "goodbye_detector"
+        await worker.queue_frames([EndFrame()])
+
+    @user_agg.event_handler("on_user_turn_started")
+    async def _on_user_started(_agg, *_args):
+        if goodbye_wait and not goodbye_wait.done():
+            goodbye_wait.cancel()  # they're still talking: carry on with the call
+            logger.info("Customer spoke after the goodbye; call continues")
+
     async def _finish(*_args):
         if timer:
             timer.cancel()
+        if goodbye_wait:
+            goodbye_wait.cancel()
         if not log.dir.joinpath("transcript.json").exists():
             log.transcript(context, state, channel)
             asyncio.create_task(_ingest(log.dir))

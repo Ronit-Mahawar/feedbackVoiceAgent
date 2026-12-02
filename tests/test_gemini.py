@@ -183,3 +183,29 @@ def test_gemini_config_accepts_feedback_schema():
     cfg = gemini_config()
     assert cfg.response_mime_type == "application/json"
     assert "topics" in cfg.response_json_schema["required"]
+
+
+def test_voice_transcript_with_gemini_thought_signatures():
+    """Bug 8: Pipecat keeps Gemini thought signatures in the context as LLMSpecificMessage
+    objects. The first real voice call saved them as strings and extraction crashed."""
+    from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+
+    sig = LLMSpecificMessage(llm="google", message={"type": "thought_signature", "signature": b"\x12"})
+    ctx = LLMContext(messages=[
+        {"role": "user", "content": "[call connected]"},
+        {"role": "assistant", "content": "Hi, is this Priya?"},
+        {"role": "user", "content": "Haan"},
+        sig,
+        {"role": "assistant", "content": "Accha, blender kaisa chal raha hai?"},
+    ])
+
+    # The bot no longer saves them ...
+    import bot
+    saved = [m for m in ctx.get_messages() if not isinstance(m, bot.LLMSpecificMessage)]
+    assert all(isinstance(m, dict) for m in saved) and len(saved) == 4
+
+    # ... and calls saved before the fix (signature stringified by default=str) still normalize.
+    old_file = json.loads(json.dumps(ctx.get_messages(), default=str))
+    turns = normalize(old_file)
+    assert [t["speaker"] for t in turns] == ["system", "agent", "customer", "agent"]
+    assert not any("thought_signature" in t["text"] for t in turns)

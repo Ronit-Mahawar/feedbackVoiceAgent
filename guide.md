@@ -240,6 +240,32 @@ uv run python -m web                                      # real calls from data
 - **Fix:** default port 8050, and `python -m web` checks whether the port is free *before* starting, exiting with a clear message if not.
 - **Lesson:** when the tests pass but the browser disagrees, check **which process** is answering before debugging the code.
 
+### Bug 8: the first voice call never reached the database
+- **Symptom:** after the first real voice call the log said `Ingest failed: 'str' object has no attribute 'get'`. The call wasn't in the DB or the dashboard.
+- **Cause:** with Gemini, Pipecat keeps the model's *thought signatures* in the context as `LLMSpecificMessage` objects, not dicts. The transcript was saved with `json.dumps(default=str)`, which quietly turned them into strings, and the normalizer expected every message to be a dict. The Gemini voice path had never run before, and every test fixture came from Claude or the text harness.
+- **Fix:** the bot drops provider-specific entries when saving; the normalizer skips any non-dict entry, so the already-saved call is readable. A regression test builds a real `LLMContext` with a signature.
+- **Lesson:** `default=str` hides type problems instead of failing. And a fixture set is only as good as the paths it came from: add a fixture from every provider × channel you actually run.
+
+### Bugs 9–11: what the first voice call showed about the live model (D34)
+- **Spoke a system note aloud:** Flash-Lite copied our `[bracketed note]` convention and wrote its own, which TTS read out. The prompt already forbade this, so the fix is in code: a text processor between the LLM and TTS strips `[...]`, keeping its state across sentence chunks.
+- **Said "ten one five" for ticket 1015:** two instructions conflicted. The tool returned "1 0 1 5" and the voice rules said "write numbers as words", so the model converted it, wrongly. Now the tool returns only words.
+- **Said goodbye but never hung up:** the goodbye was plain text, not `end_call`. The tool results now carry a `next` field telling the model how to finish, at the moment it decides.
+- **Lesson:** text evals passed on all three. Voice-only failures need voice calls, and prompt rules alone don't hold on a small, fast model: put guarantees in code when the cost of failure is something the customer hears.
+
+### Bug 12: the prompt fix for hanging up held only half the time (D35)
+- **Symptom:** on the second voice call the agent again said goodbye in plain text and left the line open. The D34 reminder came back with the escalate and callback results, but this call had no tool call at all.
+- **Fix:** a goodbye detector on each finished reply. On a match the bot doesn't hang up straight away: it waits 3 s, hangs up if the customer is silent, and carries on if they speak. A false positive costs a pause, not a dropped call.
+- **Lesson:** design a backstop so its *failure mode* is cheap. Hanging up on a keyword match would have been simpler, but its mistakes land on the customer.
+
+### Difficulty: the extraction model was down for over an hour
+- `gemini-3.8-flash` returned 503 ("high demand") all afternoon, and the next model down was overloaded too. The calls were safe because the call row is stored before extraction (D25), but the dashboard had nothing.
+- **Fix:** retry once, then fall back down a model chain, and record which model actually produced each row. Only overloads fall back: a refusal or a schema error is a real problem, not something to route around.
+
+### Bug 13: the agent's notes came back in round brackets (D36)
+- **Symptom:** on the third voice call the agent spoke "*(Note: The customer made a joke ... so I should respond playfully)*" aloud before its real reply. The D34 filter only removed square brackets.
+- **Fix:** the filter now also removes round brackets, lines starting with "Note:", and stray asterisks. Tests stream the exact call-3 replies through the real sentence aggregator.
+- **Lesson:** a filter built from one example catches that example. The model will find another wrapper, so log every removal and look at real transcripts after each change.
+
 ### Small catches while building
 - **Template name clash:** the overview passed a `sentiment` list *and* imported a `sentiment()` macro, so one would have hidden the other. Caught by reading the template before running it; renamed to `sentiment_parts`.
 - **Invalid dependency extra:** `pipecat-ai[local-smart-turn-v3]` doesn't exist (uv warned). Smart Turn v3 ships in the core package, so the extra was removed and the import checked.

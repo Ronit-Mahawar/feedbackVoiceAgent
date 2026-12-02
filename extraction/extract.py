@@ -5,7 +5,10 @@ selected vendor (Claude Sonnet 5.5 or Gemini 3.8 Flash), medium reasoning, struc
 outputs for guaranteed-valid JSON, and a verbatim check on every quote.
 """
 import re
+import time
 import unicodedata
+
+from loguru import logger
 
 import llm_provider
 from extraction.normalize import render
@@ -43,17 +46,53 @@ def _prompt(turns: list[dict], customer: dict) -> str:
     return f"{context}\n<transcript>\n{render(turns)}\n</transcript>"
 
 
-def extract(turns: list[dict], customer: dict, client=None) -> CallFeedback:
+def extract(turns: list[dict], customer: dict, client=None, model: str | None = None) -> CallFeedback:
+    model = model or model_name()
     if llm_provider.provider() == "gemini":
-        return _extract_gemini(turns, customer, client)
-    return _extract_anthropic(turns, customer, client)
+        return _extract_gemini(turns, customer, client, model)
+    return _extract_anthropic(turns, customer, client, model)
 
 
-def _extract_anthropic(turns, customer, client=None) -> CallFeedback:
+# HTTP codes that mean "busy, try later or elsewhere": rate limit, unavailable, Anthropic overloaded.
+_OVERLOADED = {429, 503, 529}
+RETRY_WAIT_SECS = 5
+
+
+def is_overloaded(e: Exception) -> bool:
+    code = getattr(e, "code", None) or getattr(e, "status_code", None)
+    return code in _OVERLOADED
+
+
+def extract_with_fallback(turns: list[dict], customer: dict, client=None,
+                          sleep=time.sleep) -> tuple[CallFeedback, str]:
+    """Extract with the primary model; if it's overloaded, retry once, then walk the
+    fallback chain (D35). Returns the feedback and the model that actually produced it,
+    which is stored per row so mixed-model results can be told apart.
+
+    Only overloads fall through. A refusal, a truncated answer or a schema error would
+    likely repeat on another model, and hiding them would hide a real problem.
+    """
+    chain = llm_provider.model_chain("extraction")
+    attempts = [chain[0], chain[0], *chain[1:]]  # primary twice: one retry after a pause
+    last: Exception | None = None
+    for i, model in enumerate(attempts):
+        if i == 1:
+            sleep(RETRY_WAIT_SECS)
+        try:
+            return extract(turns, customer, client, model), model
+        except Exception as e:
+            if not is_overloaded(e):
+                raise
+            logger.warning(f"Extraction model {model} overloaded ({getattr(e, 'code', '') or getattr(e, 'status_code', '')}), trying next")
+            last = e
+    raise last
+
+
+def _extract_anthropic(turns, customer, client=None, model=None) -> CallFeedback:
     import anthropic
     client = client or anthropic.Anthropic()
     resp = client.beta.messages.parse(
-        model=model_name(),
+        model=model or model_name(),
         max_tokens=16000,
         system=SYSTEM,
         messages=[{"role": "user", "content": _prompt(turns, customer)}],
@@ -88,12 +127,12 @@ def gemini_config():
     )
 
 
-def _extract_gemini(turns, customer, client=None) -> CallFeedback:
+def _extract_gemini(turns, customer, client=None, model=None) -> CallFeedback:
     if client is None:
         from google import genai
         client = genai.Client(api_key=llm_provider.api_key())
     resp = client.models.generate_content(
-        model=model_name(), contents=_prompt(turns, customer), config=gemini_config())
+        model=model or model_name(), contents=_prompt(turns, customer), config=gemini_config())
     if not resp.candidates:
         raise ExtractionRefused(f"prompt blocked: {resp.prompt_feedback}")
     reason = resp.candidates[0].finish_reason
