@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% set active = 'campaigns' %}
+{% block title %}Campaigns{% endblock %}
+{% block content %}
+<div class="grid">
+  <section class="card span-8">
+    <h2>Campaigns</h2>
+    <p class="sub">Each campaign says what the agent should learn about and when it should escalate. Every customer belongs to one campaign.</p>
+    {% if campaigns %}
+    <div class="table-wrap"><table>
+      <thead><tr><th>Campaign</th><th class="num">Version</th><th class="num">Customers</th><th class="num">Calls</th><th></th></tr></thead>
+      <tbody>{% for c in campaigns %}
+        <tr><td><a href="/campaigns/{{ c.id }}">{{ c.name }}</a><div class="muted">{{ c.id }}</div></td>
+          <td class="num">v{{ c.version }}</td><td class="num">{{ c.customers }}</td><td class="num">{{ c.calls }}</td>
+          <td class="nowrap"><a href="/?campaign={{ c.id }}">Results</a></td></tr>
+      {% endfor %}</tbody></table></div>
+    {% else %}<div class="empty">No campaigns yet.</div>{% endif %}
+  </section>
+
+  <section class="card span-4">
+    <h2>New campaign</h2>
+    <p class="sub">Starts with the default topics and triggers, which you then edit.</p>
+    {% if errors %}<div class="notice error"><strong>Couldn't create it:</strong><ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>{% endif %}
+    <form method="post" action="/campaigns" class="fields">
+      <div class="field"><label for="name">Campaign name</label>
+        <input type="text" id="name" name="name" maxlength="80" required value="{{ form.get('name', '') }}" placeholder="e.g. Air purifier follow-up"></div>
+      <div class="field"><label for="company">Company name</label>
+        <input type="text" id="company" name="company" maxlength="40" required value="{{ form.get('company', '') }}" placeholder="e.g. Acme">
+        <div class="hint">Spoken by the agent: "This is Maya, Acme's AI assistant".</div></div>
+      <div class="actions"><button class="primary">Create campaign</button></div>
+    </form>
+  </section>
+</div>
+{% endblock %}

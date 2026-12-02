@@ -95,3 +95,17 @@ def test_latency_panel_reads_voice_logs(demo, tmp_path, monkeypatch):
     monkeypatch.setattr(webapp, "CALLS_DIR", tmp_path)
     html = demo.get(f"/calls/{call_id}").text
     assert "Response latency" in html and "850 ms" in html  # median of 700/800/900/2100
+
+
+def test_landing_page_served_with_config(empty, monkeypatch):
+    page = empty.get("/landing/")
+    assert page.status_code == 200 and "charcha" in page.text.lower()
+    assert 'data-link="demo"' in page.text and 'src="config.js"' in page.text
+    assert empty.get("/landing/landing.css").status_code == 200
+    assert empty.get("/landing/landing.js").status_code == 200
+    cfg = empty.get("/landing/config.js")
+    assert cfg.status_code == 200 and cfg.headers["content-type"].startswith("text/javascript")
+    assert '"dashboardUrl": "/"' in cfg.text and "localhost:7860/client/" in cfg.text
+    monkeypatch.setenv("VOICE_DEMO_URL", "https://demo.example.test/client/")
+    assert "https://demo.example.test/client/" in empty.get("/landing/config.js").text
+    assert empty.get("/landing", follow_redirects=False).status_code in (307, 308)

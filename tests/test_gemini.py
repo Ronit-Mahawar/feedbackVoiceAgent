@@ -141,9 +141,10 @@ FEEDBACK_JSON = json.dumps({
     "feedback_depth": "partial", "overall_sentiment": "mixed", "overall_rating": None,
     "would_recommend": "not_asked", "languages_used": ["hinglish"],
     "summary": "Likes the blender, but the motor is loud.",
-    "topics": [{"topic": "product_quality", "sentiment": "negative", "summary": "Loud motor.",
+    "topics": [{"topic": "product", "sentiment": "negative", "summary": "Loud motor.",
                 "quote": "motor bahut noise karti hai"}],
     "issues": [], "suggestions": [], "follow_up_needed": False, "follow_up_reason": None,
+    "triggers_hit": [],
 })
 TURNS = [{"speaker": "customer", "text": "Blender accha hai but motor bahut noise karti hai"}]
 CUSTOMER = {"name": "Priya", "product": "PowerBlend 600"}

@@ -185,3 +185,40 @@ button.small {
   border: 1px solid var(--axis); background: var(--surface); color: var(--ink-1);
 }
 button.small:hover { background: var(--hover); }
+
+/* ---------- campaigns (D37) ---------- */
+.scopebar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 16px;
+  color: var(--ink-2); font-size: 13px; }
+.scopebar strong { color: var(--ink-1); }
+select, input[type="text"], textarea {
+  font: inherit; font-size: 13px; color: var(--ink-1); background: var(--surface);
+  border: 1px solid var(--axis); border-radius: 6px; padding: 6px 8px; max-width: 100%;
+}
+textarea { width: 100%; resize: vertical; min-height: 54px; }
+input[type="text"] { width: 100%; }
+select:focus, input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+button.primary {
+  font: inherit; font-size: 13px; font-weight: 600; padding: 7px 16px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--accent); background: var(--accent); color: var(--on-fill);
+}
+button.primary:hover { filter: brightness(1.08); }
+.fields { display: grid; gap: 12px; }
+.field label { display: block; font-size: 12px; color: var(--ink-2); margin-bottom: 4px; }
+.field .hint { font-size: 11px; color: var(--muted); margin-top: 3px; }
+.row-2 { display: grid; gap: 12px; grid-template-columns: 1fr 1fr; }
+.slot { display: grid; gap: 8px; grid-template-columns: 200px 1fr; padding: 10px 0; border-top: 1px solid var(--grid); }
+.slot.trigger { grid-template-columns: 1fr 110px; }
+.slot .n { font-size: 11px; color: var(--muted); grid-column: 1 / -1; }
+.locked { padding: 10px 12px; border-radius: 6px; background: var(--hover); border: 1px dashed var(--axis);
+  font-size: 13px; color: var(--ink-2); }
+.notice { padding: 10px 12px; border-radius: 6px; margin-bottom: 16px; font-size: 13px;
+  border: 1px solid var(--ring); background: var(--surface); }
+.notice.error { border-color: var(--critical); }
+.notice.error ul { margin: 6px 0 0; padding-left: 18px; }
+.notice.ok { border-color: var(--good); }
+.tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--axis);
+  color: var(--ink-2); white-space: nowrap; }
+.actions { display: flex; gap: 12px; align-items: center; margin-top: 16px; }
+@media (max-width: 720px) {
+  .row-2, .slot, .slot.trigger { grid-template-columns: 1fr; }
+}

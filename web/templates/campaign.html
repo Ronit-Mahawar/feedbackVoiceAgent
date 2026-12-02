@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% set active = 'campaigns' %}
+{% block title %}{{ current.name }}{% endblock %}
+{% block content %}
+<p><a href="/campaigns">← All campaigns</a></p>
+<div class="call-head">
+  <h2>{{ current.name }}</h2>
+  <span class="meta">Version {{ current.version }} · saved {{ current.created_at[:16] }}</span>
+  <span class="meta"><a href="/?campaign={{ campaign_id }}">See results</a></span>
+</div>
+
+{% if errors %}<div class="notice error"><strong>Not saved.</strong> Fix these and save again:<ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% elif created %}<div class="notice ok">Campaign created with the default topics and triggers. Edit them below.</div>
+{% elif saved %}<div class="notice ok">Saved as version {{ saved }}. New calls use it; earlier calls keep the version they were asked with.</div>
+{% elif saved == 0 %}<div class="notice">Nothing changed, so no new version was saved.</div>{% endif %}
+
+<div class="grid">
+  <section class="card span-8">
+    <h2>What the agent learns and escalates</h2>
+    <p class="sub">Saving creates a new version. Calls already made keep the version they used.</p>
+    <form method="post" action="/campaigns/{{ campaign_id }}">
+      <div class="row-2">
+        <div class="field"><label for="company">Company name</label>
+          <input type="text" id="company" name="company" maxlength="{{ limits.name }}" required value="{{ edit.company }}"></div>
+        <div class="field"><label for="agent_name">Agent name</label>
+          <input type="text" id="agent_name" name="agent_name" maxlength="{{ limits.name }}" required value="{{ edit.agent_name }}"></div>
+      </div>
+
+      <div class="section-title">Topics to learn about (up to {{ limits.topics }})</div>
+      <p class="sub">The agent brings these up as the conversation allows, following the customer's lead. Leave a row empty to remove it.</p>
+      {% for i in range(limits.topics) %}{% set t = edit.topics[i] if i < edit.topics | length else {} %}
+      <div class="slot">
+        <span class="n">Topic {{ i + 1 }}</span>
+        <input type="hidden" name="topic_id_{{ i }}" value="{{ t.id or '' }}">
+        <div class="field"><label for="topic_name_{{ i }}">Name</label>
+          <input type="text" id="topic_name_{{ i }}" name="topic_name_{{ i }}" maxlength="{{ limits.name }}" value="{{ t.name or '' }}" placeholder="e.g. Noise"></div>
+        <div class="field"><label for="topic_learn_{{ i }}">What to learn</label>
+          <textarea id="topic_learn_{{ i }}" name="topic_learn_{{ i }}" maxlength="{{ limits.text }}" rows="2" placeholder="e.g. How loud it is, and whether that bothers them">{{ t.learn or '' }}</textarea></div>
+      </div>
+      {% endfor %}
+
+      <div class="section-title">Escalate when (up to {{ limits.triggers }})</div>
+      <p class="sub">When the customer says something that matches, the agent opens a support ticket and reads the number out. After the call, a check opens a ticket for any trigger the agent missed.</p>
+      <div class="locked"><strong>Always escalated, urgent:</strong> {{ limits.safety }}. This can't be turned off.</div>
+      {% for i in range(limits.triggers) %}{% set t = edit.triggers[i] if i < edit.triggers | length else {} %}
+      <div class="slot trigger">
+        <span class="n">Trigger {{ i + 1 }}{% if t.id %} · <code>{{ t.id }}</code>{% endif %}</span>
+        <input type="hidden" name="trigger_id_{{ i }}" value="{{ t.id or '' }}">
+        <div class="field"><label for="trigger_when_{{ i }}">When the customer…</label>
+          <input type="text" id="trigger_when_{{ i }}" name="trigger_when_{{ i }}" maxlength="{{ limits.text }}" value="{{ t.when or '' }}" placeholder="e.g. Says the delivery person was rude"></div>
+        <div class="field"><label for="trigger_severity_{{ i }}">Severity</label>
+          <select id="trigger_severity_{{ i }}" name="trigger_severity_{{ i }}">
+            {% for s in limits.severities %}<option value="{{ s }}" {{ 'selected' if (t.severity or 'normal') == s }}>{{ s | label }}</option>{% endfor %}
+          </select></div>
+      </div>
+      {% endfor %}
+
+      <div class="actions"><button class="primary">Save as new version</button>
+        <span class="muted">Text is kept to one line and {{ limits.text }} characters, because it goes into the agent's instructions.</span></div>
+    </form>
+  </section>
+
+  <section class="card span-4">
+    <h2>Customers</h2>
+    <p class="sub">Calls to these customers use this campaign's latest version</p>
+    {% if members %}
+    <table><tbody>{% for c in members %}<tr><td>{{ c.name }}<div class="muted">{{ c.product }}</div></td>
+      <td class="muted nowrap">{{ c.id }}</td></tr>{% endfor %}</tbody></table>
+    {% else %}<div class="empty">No customers yet.</div>{% endif %}
+    {% if others %}
+    <form method="post" action="/campaigns/{{ campaign_id }}/customers" class="actions">
+      <label for="customer_id" class="muted">Move here</label>
+      <select id="customer_id" name="customer_id">
+        {% for c in others %}<option value="{{ c.id }}">{{ c.name }} ({{ c.campaign_id }})</option>{% endfor %}
+      </select>
+      <button class="small">Move</button>
+    </form>
+    {% endif %}
+
+    <div class="section-title">Version history</div>
+    <table><thead><tr><th>Version</th><th>Saved</th><th class="num">Calls</th></tr></thead><tbody>
+      {% for v in versions %}<tr><td>v{{ v.version }}</td><td class="nowrap muted">{{ v.created_at[:16] }}</td>
+        <td class="num">{% if v.calls %}<a href="/?campaign={{ campaign_id }}&version={{ v.version }}">{{ v.calls }}</a>{% else %}0{% endif %}</td></tr>
+      {% endfor %}
+    </tbody></table>
+  </section>
+</div>
+{% endblock %}

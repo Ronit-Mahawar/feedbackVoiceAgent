@@ -31,11 +31,12 @@ def fake_feedback(**over) -> CallFeedback:
     base = dict(
         feedback_depth="full", overall_sentiment="mixed", overall_rating=None, would_recommend="maybe",
         languages_used=["hinglish"], summary="Likes smoothies; motor is loud; delivery was late.",
-        topics=[TopicFeedback(topic="product_quality", sentiment="negative",
+        topics=[TopicFeedback(topic="product", sentiment="negative",
                               summary="Motor is very noisy.", quote="motor bahut noise karti hai")],
-        issues=[Issue(description="Loud motor since day one", category="product_defect",
+        issues=[Issue(description="Loud motor since day one", topic="product",
                       severity="medium", resolved=False)],
-        suggestions=["Offer a quieter model"], follow_up_needed=False, follow_up_reason=None)
+        suggestions=["Offer a quieter model"], follow_up_needed=False, follow_up_reason=None,
+        triggers_hit=[])
     base.update(over)
     return CallFeedback(**base)
 
@@ -78,11 +79,11 @@ def test_verify_quotes_drops_invented_quotes():
     from extraction.extract import verify_quotes
     turns = normalize(load("call_voice_hinglish")["messages"])
     fb = fake_feedback(topics=[
-        TopicFeedback(topic="product_quality", sentiment="negative", summary="noisy",
+        TopicFeedback(topic="product", sentiment="negative", summary="noisy",
                       quote="Motor bahut NOISE karti hai!"),          # real (case/punct differ)
         TopicFeedback(topic="delivery", sentiment="negative", summary="late",
                       quote="delivery was terrible and slow"),        # invented
-        TopicFeedback(topic="product_overall", sentiment="positive", summary="ok",
+        TopicFeedback(topic="other", sentiment="positive", summary="ok",
                       quote="Hi, is this Priya?"),                    # agent's words, not customer's
     ])
     assert verify_quotes(fb, turns) == 2

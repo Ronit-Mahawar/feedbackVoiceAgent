@@ -266,6 +266,17 @@ uv run python -m web                                      # real calls from data
 - **Fix:** the filter now also removes round brackets, lines starting with "Note:", and stray asterisks. Tests stream the exact call-3 replies through the real sentence aggregator.
 - **Lesson:** a filter built from one example catches that example. The model will find another wrapper, so log every removal and look at real transcripts after each change.
 
+### Change: campaigns instead of a hardcoded Acme setup (D37)
+- **Trigger:** after call 3, the question was whether a rude delivery person should be escalated. Ronit's point was that this isn't ours to decide. The business running the calls should say what it wants to learn and what's urgent.
+- **What changed:** topics, escalation triggers and the company and agent names now come from a campaign the business edits in the dashboard. Every save is a new version, and each call records the version it used. The safety base stays in code. After the call, extraction checks the transcript against the triggers and opens a ticket for any trigger the agent missed.
+- **Lesson:** when a design question keeps coming up as "should we handle case X?", check whether X is a product decision someone else owns. If it is, the right move is to make it configurable, with a fixed floor for the parts nobody should turn off.
+
+### Bug 14: the agent mixed up two customers (D38)
+- **Symptom:** on three short calls on 2 Dec, the opener said "Hi, is this Priya? … your blender", and the next reply said "Hi Ronit… the lehenga". When the customer said the blender was "bahut hi bekaar", the agent asked about "fabric ya fitting".
+- **Cause:** to test as himself, Ronit had hardcoded his name and "lehenga" in `customer_facts()`. That only changed the agent's background facts. The opener, extraction and dashboard still read customer `c001` (Priya, blender) from the database, so the model was given two customers.
+- **Fix:** `customer_facts()` reads the customer record again, and a test customer `c005` (Ronit Mahawar, lehenga) was added to `data/customers.json` and the database. Run the bot with `CUSTOMER_ID=c005`.
+- **Lesson:** test data belongs in the same place as real data. A shortcut that overrides one consumer of a record leaves the others disagreeing, and an LLM shown both will blend them.
+
 ### Small catches while building
 - **Template name clash:** the overview passed a `sentiment` list *and* imported a `sentiment()` macro, so one would have hidden the other. Caught by reading the template before running it; renamed to `sentiment_parts`.
 - **Invalid dependency extra:** `pipecat-ai[local-smart-turn-v3]` doesn't exist (uv warned). Smart Turn v3 ships in the core package, so the extra was removed and the import checked.

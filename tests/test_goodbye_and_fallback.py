@@ -60,7 +60,7 @@ def _fake_extract(outcomes):
     """outcomes: model -> exception to raise, or anything else to return."""
     calls = []
 
-    def fake(turns, customer, client=None, model=None):
+    def fake(turns, customer, client=None, model=None, cv=None):
         calls.append(model)
         out = outcomes[model]
         if isinstance(out, Exception):
@@ -94,7 +94,7 @@ def test_primary_recovering_on_retry_needs_no_fallback(monkeypatch):
     monkeypatch.delenv("EXTRACTION_MODEL", raising=False)
     state = {"n": 0}
 
-    def flaky(turns, customer, client=None, model=None):
+    def flaky(turns, customer, client=None, model=None, cv=None):
         state["n"] += 1
         if state["n"] == 1:
             raise Overloaded()

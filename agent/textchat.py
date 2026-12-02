@@ -21,7 +21,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from call import TOOLS, CallState, NotCallable, load_customer, run_tool  # noqa: E402
+from call import CallState, NotCallable, load_campaign, load_customer, run_tool, tools_for  # noqa: E402
 from system_notes import strip_system_notes  # noqa: E402
 from goodbye import looks_like_goodbye  # noqa: E402
 from prompts import CALL_CONNECTED, build_system_prompt, opener  # noqa: E402
@@ -40,7 +40,7 @@ def speak(text: str):
 # Anthropic thinking blocks, Gemini thought signatures) and exposes the same four calls.
 
 class AnthropicChat:
-    def __init__(self, system: str, first: str, model: str):
+    def __init__(self, system: str, first: str, model: str, tools: list[dict]):
         import anthropic
         self.client, self.system, self.model = anthropic.Anthropic(), system, model
         self.tools = [{
@@ -48,7 +48,7 @@ class AnthropicChat:
             "input_schema": {"type": "object", "properties": t["properties"],
                              "required": t["required"], "additionalProperties": False},
             "strict": True,
-        } for t in TOOLS]
+        } for t in tools]
         # Same shape as the voice bot's context: bracketed system note, then scripted opener.
         self.messages: list[dict] = [{"role": "user", "content": CALL_CONNECTED},
                                      {"role": "assistant", "content": first}]
@@ -83,7 +83,7 @@ class AnthropicChat:
 
 
 class GeminiChat:
-    def __init__(self, system: str, first: str, model: str):
+    def __init__(self, system: str, first: str, model: str, tools: list[dict]):
         from google import genai
         from google.genai import types
         self.types, self.model = types, model
@@ -94,7 +94,7 @@ class GeminiChat:
                 name=t["name"], description=t["description"],
                 parameters_json_schema={"type": "object", "properties": t["properties"],
                                         "required": t["required"]},
-            ) for t in TOOLS])],
+            ) for t in tools])],
             # Lowest thinking level = fastest reply, same as the voice bot (D32).
             thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             # We run the tools ourselves, so the SDK must not try to.
@@ -155,9 +155,12 @@ BACKENDS = {"anthropic": AnthropicChat, "gemini": GeminiChat}
 class TextCall:
     def __init__(self, customer: dict):
         self.provider, self.model = llm_provider.provider(), llm_provider.model("live")
-        self.state = CallState(customer=customer)
-        first = opener(customer)
-        self.chat = BACKENDS[self.provider](build_system_prompt(customer), first, self.model)
+        cv = load_campaign(customer)  # same campaign version for the whole call (D37)
+        self.state = CallState(customer=customer, campaign_id=cv["campaign_id"],
+                               campaign_version=cv["version"])
+        first = opener(customer, cv)
+        self.chat = BACKENDS[self.provider](build_system_prompt(customer, cv), first, self.model,
+                                            tools_for(cv))
         self.started = time.time()
         self.latencies_ms: list[int] = []
         speak(first)

@@ -3,6 +3,23 @@
 {% set active = 'overview' %}
 {% block content %}
 
+<form class="scopebar" method="get" action="/">
+  <label for="campaign">Campaign</label>
+  <select id="campaign" name="campaign" onchange="this.form.version && (this.form.version.value=''); this.form.submit()">
+    <option value="">All campaigns</option>
+    {% for c in scope.campaigns %}<option value="{{ c.id }}" {{ 'selected' if c.id == scope.campaign }}>{{ c.name }}</option>{% endfor %}
+  </select>
+  {% if scope.campaign %}
+  <label for="version">Version</label>
+  <select id="version" name="version" onchange="this.form.submit()">
+    <option value="">All versions</option>
+    {% for v in scope.versions %}<option value="{{ v.version }}" {{ 'selected' if v.version == scope.version }}>v{{ v.version }} · {{ v.calls }} call{{ 's' if v.calls != 1 }}</option>{% endfor %}
+  </select>
+  <a href="/campaigns/{{ scope.campaign }}">Edit campaign</a>
+  {% endif %}
+  <noscript><button class="small">Apply</button></noscript>
+</form>
+
 <section class="kpis">
   <div class="card kpi"><div class="label">Calls</div><div class="value">{{ ov.calls }}</div>
     <div class="note">{{ ov.extraction.get('done', 0) }} extracted · {{ ov.extraction.get('skipped', 0) }} skipped{% if ov.extraction.get('failed') %} · {{ ov.extraction.failed }} failed{% endif %}</div></div>
@@ -15,7 +32,7 @@
     <div class="value">{{ ov.recommend_yes_pct ~ '%' if ov.recommend_yes_pct is not none else '-' }}</div>
     <div class="note">of {{ ov.recommend_asked }} who were asked</div></div>
   <div class="card kpi"><div class="label">Open escalations</div><div class="value">{{ ov.open_escalations }}</div>
-    <div class="note"><a href="/escalations">View tickets</a></div></div>
+    <div class="note"><a href="/escalations{{ '?campaign=' ~ scope.campaign if scope.campaign }}">View tickets</a></div></div>
   <div class="card kpi"><div class="label">Callbacks requested</div><div class="value">{{ ov.pending_callbacks }}</div>
     <div class="note">customer was busy</div></div>
 </section>
@@ -76,7 +93,7 @@
   </section>
 
   <section class="card span-6">
-    <h2>Open issues by category</h2>
+    <h2>Open issues by topic</h2>
     <p class="sub">Unresolved problems customers reported</p>
     {% for c in issue_cats if c.open %}
     <div class="hbar">
@@ -89,7 +106,7 @@
     {% else %}<div class="empty">No open issues.</div>{% endfor %}
     {% if issue_cats %}
     <details class="tableview"><summary>Show table</summary>
-      <table><thead><tr><th>Category</th><th class="num">Open</th><th class="num">High</th><th class="num">All time</th></tr></thead><tbody>
+      <table><thead><tr><th>Topic</th><th class="num">Open</th><th class="num">High</th><th class="num">All time</th></tr></thead><tbody>
       {% for c in issue_cats %}<tr><td>{{ c.label }}</td><td class="num">{{ c.open }}</td><td class="num">{{ c.high }}</td><td class="num">{{ c.total }}</td></tr>{% endfor %}
       </tbody></table></details>
     {% endif %}
@@ -113,9 +130,9 @@
     <p class="sub">Unresolved, most severe first</p>
     {% if open_issues %}
     <div class="table-wrap"><table>
-      <thead><tr><th>Severity</th><th>Issue</th><th>Category</th><th>Customer</th><th>Product</th><th>Call</th></tr></thead>
+      <thead><tr><th>Severity</th><th>Issue</th><th>Topic</th><th>Customer</th><th>Product</th><th>Call</th></tr></thead>
       <tbody>{% for i in open_issues %}
-        <tr><td>{{ severity(i.severity) }}</td><td>{{ i.description }}</td><td>{{ i.category | label }}</td>
+        <tr><td>{{ severity(i.severity) }}</td><td>{{ i.description }}</td><td>{{ i.category_label }}</td>
           <td>{{ i.name }}</td><td class="muted">{{ i.product }}</td>
           <td><a href="/calls/{{ i.call_id }}">{{ i.created_at[:10] }}</a></td></tr>
       {% endfor %}</tbody></table></div>

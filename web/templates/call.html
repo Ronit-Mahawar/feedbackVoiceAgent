@@ -7,6 +7,7 @@
   <h2>{{ call.name }}</h2>
   <span class="meta">{{ call.product }}</span>
   <span class="meta">{{ call.created_at }} · {{ call.channel }} · {{ call.duration_s | duration }}</span>
+  {% if cv %}<span class="meta">Campaign: <a href="/campaigns/{{ cv.campaign_id }}">{{ cv.name }}</a> v{{ cv.version }}</span>{% endif %}
   <span class="meta">Outcome: <strong>{{ call.outcome_label }}</strong>{% if call.callback_time %} · call back {{ call.callback_time }}{% endif %}</span>
 </div>
 
@@ -17,7 +18,7 @@
     {% if call.turns %}
     <div class="turns">
       {% for t in call.turns %}
-      <div class="turn {{ t.speaker }}">{% if t.speaker != 'system' %}<span class="who">{{ 'Maya (agent)' if t.speaker == 'agent' else call.name }}</span>{% endif %}{{ t.text }}</div>
+      <div class="turn {{ t.speaker }}">{% if t.speaker != 'system' %}<span class="who">{{ ((cv.agent_name if cv else 'Agent') ~ ' (agent)') if t.speaker == 'agent' else call.name }}</span>{% endif %}{{ t.text }}</div>
       {% endfor %}
     </div>
     {% else %}<div class="empty">Nothing was said on this call.</div>{% endif %}
@@ -44,6 +45,9 @@
     {% if fb.issues %}<div class="section-title">Issues</div>
       <table><tbody>{% for i in fb.issues %}<tr><td>{{ severity(i.severity) }}</td><td>{{ i.description }}{% if i.resolved %} <span class="muted">(resolved)</span>{% endif %}</td></tr>{% endfor %}</tbody></table>
     {% endif %}
+    {% if fb.triggers_hit %}<div class="section-title">Escalation triggers matched</div>
+      <table><tbody>{% for h in fb.triggers_hit %}<tr><td class="nowrap"><span class="tag">{{ h.trigger }}</span></td><td>{{ h.summary }}<blockquote>“{{ h.quote }}”</blockquote></td></tr>{% endfor %}</tbody></table>
+    {% endif %}
     {% if fb.suggestions %}<div class="section-title">Suggestions</div>
       <ul class="plain">{% for s in fb.suggestions %}<li>{{ s }}</li>{% endfor %}</ul>{% endif %}
     {% else %}
@@ -52,7 +56,7 @@
     {% endif %}
 
     {% if call.escalations %}<div class="section-title">Escalations</div>
-      <table><tbody>{% for e in call.escalations %}<tr><td class="nowrap"><strong>{{ e.ticket }}</strong></td><td>{{ severity(e.severity) }}</td><td>{{ e.issue }}</td>
+      <table><tbody>{% for e in call.escalations %}<tr><td class="nowrap"><strong>{{ e.ticket }}</strong><div class="muted">{{ 'post-call' if e.source == 'post_call' else 'live' }}</div></td><td>{{ severity(e.severity) }}</td><td>{{ e.issue }}</td>
         <td>{% if e.status == 'open' %}<form method="post" action="/escalations/{{ e.ticket }}/resolve"><button class="small">Resolve</button></form>{% else %}<span class="muted">{{ e.status | label }}</span>{% endif %}</td></tr>{% endfor %}</tbody></table>
     {% endif %}
 

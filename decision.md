@@ -522,7 +522,7 @@ Removed text is logged as `Dropped system-note text`. The stripper still tracks 
 
 ## D37. Campaigns set by the business, not hardcoded for Acme (decided by Ronit)
 
-**Decided by:** Ronit, 2026-12-02. Not built yet.
+**Decided by:** Ronit, 2026-12-02. Built the same day.
 
 **Context:** after call 3 the question came up whether a rude delivery person should be escalated. Ronit pointed out that this is not ours to hardcode: the business running the calls should decide what it wants to learn and what counts as urgent. Three things were written for one company: the topic list in `agent/prompts.py`, the escalation rules in the same prompt, and the topic and issue categories in `extraction/schema.py` that the dashboard groups by.
 
@@ -535,11 +535,68 @@ Removed text is logged as `Dropped system-note text`. The stripper still tracks 
 | Enforcing the business's triggers | live only · live + post-call check | **Live + post-call check**: extraction opens a ticket for a trigger the agent missed |
 | Limits on the business's text | cap 6 · cap 4 · no limits | **Max 4 topics, short fields**, no free-form instructions box |
 
-**Planned build (defaults, open to change before building):**
+**How it's built** (defaults Claude chose where the table above leaves a gap are marked *default*):
 - **Data:** a `campaigns` table, and a `campaign_versions` table (company name, agent name, up to 4 topics as name + "what to learn", escalation triggers as description + normal/urgent), where rows are never edited. Customers belong to a campaign. Calls store `campaign_id` and `campaign_version`. Escalations store their source (`live` or `post_call`) and which trigger they matched.
-- **Existing data:** becomes campaign "Acme blender feedback", version 1, with today's topics, so old calls and the dashboard keep working.
-- **Bot:** loads the customer's campaign and its latest version when the call starts, and keeps that version for the whole call. The business's text goes into its own clearly marked section of the prompt. The safety base and all voice and behaviour rules stay in code.
+- **Existing data:** a migration on first connect adds the new columns and puts every existing customer and call in campaign `acme-feedback` ("Acme post-purchase feedback"), version 1. Its 4 topics condense the old 6: product experience, delivery and packaging, would recommend, one improvement. Its triggers are the old prompt's rules: defect, refund or replacement, unresolved past ticket, very upset. Old feedback rows keep their old topic ids, and the dashboard still labels them.
+- **Company field is the brand** ("Acme"), because the opener says "Acme's AI assistant". *default*
+- **Up to 6 triggers,** each one line and at most 200 characters, like topic text. *default*
+- **Bot:** loads the customer's campaign and its latest version when the call starts, and keeps that version for the whole call (`agent/call.py: load_campaign`). The business's text goes into its own section, "Set by <company> for this campaign", which says it never changes other rules. Every field is flattened to one line, so it can't start a new section. The safety base and all voice and behaviour rules stay in code.
+- **Escalation rules in the prompt:** safety is always escalated, as urgent. A match with a campaign trigger is escalated with that trigger. A question the agent can't answer is escalated with trigger `other`. Anything else, even a complaint, is not escalated; it's captured as feedback. The last two are fixed in code. *default*
+- **`escalate_to_human` takes a `trigger`** whose allowed values are built per campaign version (`tools_for(cv)`), so live tickets record what they matched.
 - **Extraction:** the topic list is built per call from that version's topics plus "other". Issues are tagged with the same topics instead of the fixed categories. A new `triggers_hit` field lists matched triggers, each with a verbatim quote checked like other quotes (D23). A trigger hit with no live escalation creates a `post_call` ticket.
-- **Dashboard:** a Campaigns page to create a campaign, edit it (which saves a new version) and see version history, with limits checked on the server. The overview and calls can be filtered by campaign, and topic counts are per version.
+- **Post-call tickets** get the id `PC-<call>-<trigger>`, so re-ingesting a call never duplicates one. A live escalation saved without a trigger (transcripts from before D37) is treated as covering everything. A trigger hit without a real quote from the customer is dropped, because it can open a ticket.
+- **Dashboard:** `/campaigns` lists campaigns and creates one, which starts from the default topics and triggers. `/campaigns/<id>` edits the campaign: saving creates a new version only if something changed. The safety base is shown read-only. The page also has version history with call counts, and a way to move customers into the campaign. Limits are checked on the server, and every error is shown at once. The overview, escalations and API take `?campaign=&version=`. Escalations show whether the agent raised them live or the post-call check did.
+
+**Checked:**
+- 20 new tests in `tests/test_campaigns.py` cover the limits, migrating an old database, versioning, the prompt and tools, the per-campaign schema, dropping trigger hits with unreal quotes, post-call tickets and their idempotency, and the pages, including escaping the business's text. 86 tests pass in total.
+- On a copy of the real database, the pages were checked in the browser.
+- A real Gemini extraction of call 3, run against a version 2 that adds "Says the delivery person was rude", did three things:
+  - sorted the feedback into the campaign topics;
+  - matched the new trigger with the customer's exact words;
+  - produced a `post_call` ticket, because the agent hadn't escalated it.
+
+**Tradeoffs / to validate:**
+- **Not tried on a voice call yet.** The live agent now escalates fewer things by default: a plain complaint that matches no trigger is only recorded.
+- **Renaming a topic keeps its id,** so the dashboard keeps counting it as the same topic. Deleting a topic and adding a new one in the same slot gives it a new id.
+- **No login or CSRF protection** on the dashboard yet (D28). Anyone who can reach localhost can change what the agent says. That's fine on one machine, but it must change before the dashboard is put on a network.
 
 **Resolves:** the open question in D36. Whether a rude delivery person is escalated is now each campaign's own trigger.
+
+## D38. One source for customer facts; test as a real customer record (decided by Ronit)
+
+**Context:** three voice calls on 2 Dec (`20261202-221025`, `-221031`, `-221121`) mixed two customers. `customer_facts()` had been hardcoded to "Ronit Mahawar" / "lehenga" for testing, but the scripted opener, extraction and dashboard still read customer `c001` (Priya Sharma, blender). The agent greeted "Ronit" right after the opener said "Priya", and asked about "fabric ya fitting" when the customer talked about the blender.
+
+| Question | Options | Chosen |
+|---|---|---|
+| Where the agent gets the customer's name and product | A: restore the record lookup and add a test customer · B: restore it and let `DEMO_NAME`/`DEMO_PRODUCT` override the record for testing | **A** |
+
+**How it's built:**
+- `customer_facts()` reads the customer record again, the same record as the opener, extraction and dashboard.
+- Test customer `c005` (Ronit Mahawar, lehenga, consented, Hinglish) is in `data/customers.json` and was upserted into `data/feedback.db`. It is in the default campaign `acme-feedback`. Start the bot with `CUSTOMER_ID=c005`.
+- The D37 prompt test now passes a full customer record and checks that the facts come from it.
+
+**Tradeoffs / to validate:**
+- `c005` is in the Acme campaign, whose topics are written for appliances. For a lehenga-specific call (fit, fabric), create a campaign in the dashboard and move `c005` into it.
+- `DEMO_NAME` and `DEMO_PRODUCT` in `.env` are still not read by any code.
+
+## D38. Backchannels and noise must not derail the agent (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-02. Built the same day.
+
+**Problem:** a cough, background noise or a one-word backchannel ("yeah", "accha") while the agent was talking cut it off: the user turn started on Silero VAD alone. The agent then answered that fragment, or for pure noise asked the customer to repeat (Pipecat's default empty-turn prompt), and lost the thread of the conversation ("false barge-in" / "backchannel misclassification").
+
+| Option | Chosen |
+|---|---|
+| 1. Turn starts on words, `MinWordsUserTurnStartStrategy`: 3 words to interrupt the agent, 1 when it is quiet | **Yes** |
+| 2. Empty turn that cut the agent off: carry on where it left off instead of asking to repeat | **Yes** |
+| 3. `RNNoiseFilter` on the WebRTC input, before VAD and STT | **Yes** |
+| 4. Prompt rule to ignore short acknowledgements | No |
+
+**How it's built:** `agent/bot.py: user_params()` holds the turn settings; `INTERRUPT_MIN_WORDS = 3`. The resume note is `EMPTY_TURN_RESUME` in `agent/prompts.py`; it's bracketed, so `SystemNoteFilter` keeps it from being spoken. Noise while the agent waits still gets no answer (Pipecat default). `pipecat-ai[rnnoise]` added to `pyproject.toml`. Smart Turn v3 still decides when a turn ends.
+
+**Checked:** 7 tests in `tests/test_interruptions_d38.py` (backchannels in English and Hinglish don't interrupt, a sentence does, a one-word answer counts when the agent is quiet, the resume note and the noise filter are wired in). 94 tests pass. RNNoise starts and resamples 16 kHz <-> 48 kHz.
+
+**Tradeoffs / to validate:**
+- **Not tried on a voice call yet.**
+- A real one- or two-word interruption ("stop", "ruko") no longer cuts the agent off; the customer has to wait or say more.
+- Interrupting now waits for STT words, so barge-in is a little slower (interim transcripts keep it short).

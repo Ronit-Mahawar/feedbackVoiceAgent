@@ -7,7 +7,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "indic-transliteration>=2.3",
     "anthropic>=0.40",
-    "pipecat-ai[anthropic,cartesia,deepgram,elevenlabs,google,runner,sarvam,silero,webrtc]>=1.17.0",
+    "pipecat-ai[anthropic,cartesia,deepgram,elevenlabs,google,rnnoise,runner,sarvam,silero,webrtc]>=1.17.0",
     "jinja2>=3.1.6",
     "python-multipart>=0.0.34",
 ]

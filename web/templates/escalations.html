@@ -5,12 +5,21 @@
 {% block content %}
 <section class="card">
   <h2>Escalations</h2>
-  <p class="sub">Tickets the agent raised for the support team, open and urgent first</p>
+  <p class="sub">Tickets for the support team, open and urgent first. <span class="tag">Live</span> = the agent raised it on the call; <span class="tag">Post-call</span> = the agent missed a trigger and the check after the call raised it.</p>
+  <form class="scopebar" method="get" action="/escalations">
+    <label for="campaign">Campaign</label>
+    <select id="campaign" name="campaign" onchange="this.form.submit()">
+      <option value="">All campaigns</option>
+      {% for c in scope.campaigns %}<option value="{{ c.id }}" {{ 'selected' if c.id == scope.campaign }}>{{ c.name }}</option>{% endfor %}
+    </select>
+    <noscript><button class="small">Apply</button></noscript>
+  </form>
   {% if escalations %}
   <div class="table-wrap"><table>
-    <thead><tr><th>Ticket</th><th>Severity</th><th>Issue</th><th>Customer</th><th>Phone</th><th>Raised</th><th>Status</th></tr></thead>
+    <thead><tr><th>Ticket</th><th>Severity</th><th>Raised by</th><th>Issue</th><th>Customer</th><th>Phone</th><th>Raised</th><th>Status</th></tr></thead>
     <tbody>{% for e in escalations %}
-      <tr><td class="nowrap"><a href="/calls/{{ e.call_id }}">{{ e.ticket }}</a></td><td>{{ severity(e.severity) }}</td><td>{{ e.issue }}</td>
+      <tr><td class="nowrap"><a href="/calls/{{ e.call_id }}">{{ e.ticket }}</a></td><td>{{ severity(e.severity) }}</td>
+        <td><span class="tag">{{ 'Post-call' if e.source == 'post_call' else 'Live' }}</span>{% if e.trigger %}<div class="muted">{{ e.trigger }}</div>{% endif %}</td><td>{{ e.issue }}</td>
         <td>{{ e.name }}<div class="muted">{{ e.product }}</div></td><td class="muted">{{ e.phone }}</td>
         <td class="nowrap">{{ e.created_at[:16] }}</td>
         <td>{% if e.status == 'open' %}<form method="post" action="/escalations/{{ e.ticket }}/resolve"><button class="small">Resolve</button></form>{% else %}<span class="muted">{{ e.status | label }}</span>{% endif %}</td></tr>

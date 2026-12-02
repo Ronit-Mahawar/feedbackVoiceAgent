@@ -5,6 +5,7 @@ Tools here are control actions only (end, callback, escalate). Feedback itself i
 NOT captured by tools - it is extracted from the transcript after the call (D7),
 so the live agent never drifts into form-filling.
 """
+import copy
 import random
 import sys
 from dataclasses import asdict, dataclass, field
@@ -12,7 +13,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from db.database import connect, get_customer, list_customers  # noqa: E402
+import campaigns as cmp  # noqa: E402
+from db.database import connect, get_customer, latest_campaign_version, list_customers  # noqa: E402
 
 
 class NotCallable(Exception):
@@ -30,6 +32,16 @@ def load_customer(customer_id: str) -> dict:
     return c
 
 
+def load_campaign(customer: dict) -> dict:
+    """The latest version of the customer's campaign. The call keeps this version to the end,
+    even if the business saves a new one mid-call (D37)."""
+    with connect() as conn:
+        cv = latest_campaign_version(conn, customer.get("campaign_id") or cmp.DEFAULT_CAMPAIGN_ID)
+    if cv is None:
+        raise NotCallable(f"Campaign {customer.get('campaign_id')!r} not found - refusing to dial.")
+    return cv
+
+
 @dataclass
 class CallState:
     customer: dict
@@ -39,6 +51,8 @@ class CallState:
     ended: bool = False
     goodbye: str | None = None
     ended_by: str | None = None           # end_call | goodbye_detector | a guard's outcome (D35)
+    campaign_id: str | None = None        # the campaign version the agent was given (D37)
+    campaign_version: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -77,19 +91,31 @@ TOOLS = [
     {
         "name": "escalate_to_human",
         "description": (
-            "Create a ticket for a human support agent. Use for unresolved complaints, refund/replacement "
-            "requests, safety issues, or an upset customer. Afterwards tell the customer someone from the "
-            "support team will contact them, give them the ticket number, and follow the `next` field "
-            "of the result."
+            "Create a ticket for a human support agent. Use for a safety issue, for anything matching one "
+            "of the campaign's escalation triggers, or for a question you can't answer. Afterwards tell "
+            "the customer someone from the support team will contact them, give them the ticket number, "
+            "and follow the `next` field of the result."
         ),
         "properties": {
             "issue": {"type": "string", "description": "One-sentence summary of the problem, in English."},
             "severity": {"type": "string", "enum": ["normal", "urgent"],
-                         "description": "urgent = safety risk or very upset customer."},
+                         "description": "urgent = safety risk, or the trigger's own severity."},
+            "trigger": {"type": "string", "enum": [cmp.SAFETY_ID, "other"],  # filled per campaign
+                        "description": "Which escalation trigger this matches: 'safety', a campaign "
+                                       "trigger id, or 'other' for a question you can't answer."},
         },
-        "required": ["issue", "severity"],
+        "required": ["issue", "severity", "trigger"],
     },
 ]
+
+
+def tools_for(cv: dict) -> list[dict]:
+    """The tools with escalate_to_human's `trigger` enum set to this campaign version's triggers."""
+    tools = copy.deepcopy(TOOLS)
+    for t in tools:
+        if t["name"] == "escalate_to_human":
+            t["properties"]["trigger"]["enum"] = [cmp.SAFETY_ID, *(x["id"] for x in cv["triggers"]), "other"]
+    return tools
 
 
 _DIGIT_WORDS = "zero one two three four five six seven eight nine".split()

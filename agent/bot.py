@@ -19,8 +19,8 @@ from dotenv import load_dotenv
 from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from call import TOOLS, CallState, NotCallable, load_customer, run_tool  # noqa: E402
-from prompts import (CALL_CONNECTED, IDLE_NUDGE, NO_RESPONSE_GOODBYE, TIME_UP,  # noqa: E402
+from call import TOOLS, CallState, NotCallable, load_campaign, load_customer, run_tool, tools_for  # noqa: E402
+from prompts import (CALL_CONNECTED, EMPTY_TURN_RESUME, IDLE_NUDGE, NO_RESPONSE_GOODBYE, TIME_UP,  # noqa: E402
                      build_system_prompt, opener)
 from services import check_env, make_llm, make_stt, make_tts  # noqa: E402
 from system_notes import SystemNoteFilter  # noqa: E402
@@ -30,6 +30,7 @@ from extraction.ingest import ingest_call  # noqa: E402  (ROOT is on sys.path vi
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema  # noqa: E402
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema  # noqa: E402
+from pipecat.audio.filters.rnnoise_filter import RNNoiseFilter  # noqa: E402
 from pipecat.audio.vad.silero import SileroVADAnalyzer  # noqa: E402
 from pipecat.frames.frames import (EndFrame, EndWorkerFrame,  # noqa: E402
                                    FunctionCallResultProperties, LLMMessagesAppendFrame,
@@ -47,6 +48,9 @@ from pipecat.runner.types import RunnerArguments  # noqa: E402
 from pipecat.runner.utils import create_transport  # noqa: E402
 from pipecat.services.llm_service import FunctionCallParams  # noqa: E402
 from pipecat.transports.base_transport import TransportParams  # noqa: E402
+from pipecat.turns.empty_user_turn import EmptyUserTurnConfig  # noqa: E402
+from pipecat.turns.user_start import MinWordsUserTurnStartStrategy  # noqa: E402
+from pipecat.turns.user_turn_strategies import UserTurnStrategies  # noqa: E402
 from pipecat.workers.runner import WorkerRunner  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,9 +60,12 @@ IDLE_SECS = 10          # silence before we check "are you still there?"
 GOODBYE_WAIT_SECS = 3   # after a goodbye spoken without end_call, silence this long hangs up (D35)
 SOFT_LIMIT_SECS = 240   # nudge the agent to wrap up
 HARD_LIMIT_SECS = 360   # end no matter what
+INTERRUPT_MIN_WORDS = 3 # words needed to cut the agent off; "yeah", "okay" or noise won't (D38)
 
 transport_params = {
-    "webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True),
+    # RNNoise cleans steady background noise before VAD and STT hear it (D38).
+    "webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True,
+                                      audio_in_filter=RNNoiseFilter()),
 }
 
 
@@ -94,30 +101,45 @@ class CallLog:
         logger.info(f"Saved {self.dir}")
 
 
-def tool_schemas() -> ToolsSchema:
+def user_params() -> LLMUserAggregatorParams:
+    """How the agent decides the customer has started and finished a turn (D38).
+
+    - Start: a turn starts on transcribed words, not on raw sound. While the agent is
+      talking it takes INTERRUPT_MIN_WORDS words to cut it off, so a backchannel ("yeah",
+      "accha") or a noise burst doesn't make it drop its point. When the agent is quiet,
+      one word is enough.
+    - Stop: Smart Turn v3 (the default) still decides when they've finished.
+    - A turn with no words at all (noise that slipped through) makes the agent carry on
+      where it left off instead of asking them to repeat.
+    """
+    return LLMUserAggregatorParams(
+        vad_analyzer=SileroVADAnalyzer(),
+        user_turn_strategies=UserTurnStrategies(
+            start=[MinWordsUserTurnStartStrategy(min_words=INTERRUPT_MIN_WORDS)]),
+        empty_user_turn=EmptyUserTurnConfig(interrupted_prompt=EMPTY_TURN_RESUME),
+        user_idle_timeout=IDLE_SECS,
+    )
+
+
+def tool_schemas(cv: dict) -> ToolsSchema:
     return ToolsSchema(standard_tools=[
         FunctionSchema(name=t["name"], description=t["description"],
                        properties=t["properties"], required=t["required"])
-        for t in TOOLS
+        for t in tools_for(cv)
     ])
 
 
 async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str = "webrtc"):
     log = CallLog()
-    state = CallState(customer=customer)
+    cv = load_campaign(customer)  # fixed for the whole call (D37)
+    state = CallState(customer=customer, campaign_id=cv["campaign_id"], campaign_version=cv["version"])
     stt, tts = make_stt(), make_tts()
-    llm = make_llm(build_system_prompt(customer))
+    llm = make_llm(build_system_prompt(customer, cv))
 
     # The context starts with a bracketed system note (Claude and Gemini want a user-role first
     # message); the scripted opener is then appended as the agent's first turn (D18).
-    context = LLMContext(messages=[{"role": "user", "content": CALL_CONNECTED}], tools=tool_schemas())
-    aggregators = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(
-            vad_analyzer=SileroVADAnalyzer(),  # speech start -> barge-in
-            user_idle_timeout=IDLE_SECS,       # Smart Turn v3 (default) handles speech end
-        ),
-    )
+    context = LLMContext(messages=[{"role": "user", "content": CALL_CONNECTED}], tools=tool_schemas(cv))
+    aggregators = LLMContextAggregatorPair(context, user_params=user_params())
     user_agg = aggregators.user()
     assistant_agg = aggregators.assistant()
 
@@ -202,7 +224,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         logger.info(f"Call {log.call_id} -> {customer['name']} ({customer['id']})")
         # Scripted opener: spoken instantly (no LLM round-trip) and appended to the
         # context as the agent's first turn, so the disclosure is guaranteed.
-        await worker.queue_frames([TTSSpeakFrame(opener(customer))])
+        await worker.queue_frames([TTSSpeakFrame(opener(customer, cv))])
         timer = asyncio.create_task(call_timer())
 
     # ---------- goodbye without end_call (D35) ----------

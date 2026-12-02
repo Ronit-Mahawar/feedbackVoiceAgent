@@ -4,25 +4,45 @@
     FEEDBACK_DB=data/demo.db uv run python -m web         # demo data (run `python -m db.demo` first)
 
 Pages:  /  overview · /calls/{id} transcript + extracted feedback · /escalations
+        /landing/  Charcha landing page (static files in landing/; VOICE_DEMO_URL sets its demo link)
+        /campaigns · /campaigns/{id}   what each business wants to learn and escalate (D37)
 API:    /api/overview · /api/calls · /api/calls/{id}   (same queries as the pages)
+
+The overview, escalations and API take ?campaign=<id>&version=<n> to narrow to one campaign.
 """
 import json
+import os
 import statistics
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+import campaigns as cmp
+from db import database as db
 from db.database import ROOT, connect
 from web import queries as q
 
 HERE = Path(__file__).resolve().parent
 CALLS_DIR = ROOT / "calls"
 
-app = FastAPI(title="Acme feedback calls")
+app = FastAPI(title="Feedback calls")
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+
+
+@app.get("/landing/config.js", include_in_schema=False)
+def landing_config():
+    """Tells the landing page where its buttons go. Registered before the /landing mount so it wins;
+    opened as a plain file, the page falls back to the same local defaults."""
+    cfg = {"demoUrl": os.getenv("VOICE_DEMO_URL", "http://localhost:7860/client/"), "dashboardUrl": "/"}
+    return Response(f"window.CHARCHA_CONFIG = {json.dumps(cfg)};\n", media_type="text/javascript",
+                    headers={"Cache-Control": "no-store"})
+
+
+app.mount("/landing", StaticFiles(directory=ROOT / "landing", html=True), name="landing")
+
 # Jinja2Templates autoescapes .html templates: transcripts are customer speech, i.e.
 # untrusted input, so they must never be rendered as raw HTML (tested in test_phase4).
 templates = Jinja2Templates(directory=HERE / "templates")
@@ -72,19 +92,32 @@ def topic_rows(topics: list[dict]) -> tuple[list[dict], int]:
     return topics, side
 
 
+def get_scope(conn, campaign: str | None, version: int | None) -> dict:
+    """Validated ?campaign=&version= filter; unknown values fall back to 'all'."""
+    known = {c["id"]: c for c in db.list_campaigns(conn)}
+    if not campaign or campaign not in known:
+        return {"campaign": None, "version": None, "campaigns": list(known.values()), "versions": []}
+    versions = db.campaign_versions(conn, campaign)
+    if version not in {v["version"] for v in versions}:
+        version = None
+    return {"campaign": campaign, "version": version, "campaigns": list(known.values()),
+            "versions": versions, "name": known[campaign]["name"]}
+
+
 @app.get("/", response_class=HTMLResponse)
-def overview_page(request: Request):
+def overview_page(request: Request, campaign: str | None = None, version: int | None = None):
     with connect() as conn:
-        ov = q.overview(conn)
-        topics, _ = topic_rows(q.topic_sentiment(conn))
-        issue_cats = q.issue_categories(conn)
-        outcomes = q.outcomes(conn)
+        scope = get_scope(conn, campaign, version)
+        ov = q.overview(conn, scope)
+        topics, _ = topic_rows(q.topic_sentiment(conn, scope))
+        issue_cats = q.issue_categories(conn, scope)
+        outcomes = q.outcomes(conn, scope)
         ctx = {
-            "ov": ov, "sentiment_parts": sentiment_bar(ov), "topics": topics,
+            "ov": ov, "scope": scope, "sentiment_parts": sentiment_bar(ov), "topics": topics,
             "issue_cats": issue_cats, "issue_max": max([c["open"] for c in issue_cats] or [1]) or 1,
             "outcomes": outcomes, "outcome_max": max([o["n"] for o in outcomes] or [1]),
-            "open_issues": q.open_issues(conn), "calls": q.recent_calls(conn, 50),
-            "callbacks": q.callbacks(conn),
+            "open_issues": q.open_issues(conn, scope=scope), "calls": q.recent_calls(conn, 50, scope),
+            "callbacks": q.callbacks(conn, scope),
         }
     return templates.TemplateResponse(request, "index.html", ctx)
 
@@ -94,19 +127,108 @@ def call_page(request: Request, call_id: str):
     with connect() as conn:
         call = q.call_detail(conn, call_id)
         is_demo = q.overview(conn)["is_demo"]
+        cv = (db.get_campaign_version(conn, call["campaign_id"], call["campaign_version"])
+              if call and call.get("campaign_id") else None)
     if call is None:
         raise HTTPException(404, "Call not found")
     return templates.TemplateResponse(request, "call.html", {
-        "call": call, "latency": latency_stats(call_id), "ov": {"is_demo": is_demo}})
+        "call": call, "cv": cv, "latency": latency_stats(call_id), "ov": {"is_demo": is_demo}})
 
 
 @app.get("/escalations", response_class=HTMLResponse)
-def escalations_page(request: Request):
+def escalations_page(request: Request, campaign: str | None = None):
     with connect() as conn:
-        rows = q.escalations(conn)
+        scope = get_scope(conn, campaign, None)
+        rows = q.escalations(conn, scope)
         is_demo = q.overview(conn)["is_demo"]
     return templates.TemplateResponse(request, "escalations.html",
-                                      {"escalations": rows, "ov": {"is_demo": is_demo}})
+                                      {"escalations": rows, "scope": scope, "ov": {"is_demo": is_demo}})
+
+
+# ---------- campaigns (D37) ----------
+# Localhost-only internal tool, like the rest of the dashboard: no auth/CSRF yet (D28).
+
+LIMITS = {"topics": cmp.MAX_TOPICS, "triggers": cmp.MAX_TRIGGERS, "name": cmp.NAME_MAX,
+          "text": cmp.TEXT_MAX, "safety": cmp.SAFETY_BASE, "severities": cmp.SEVERITIES}
+
+
+def form_version(form) -> dict:
+    """Read the campaign form's fixed slots (topic_name_0.., trigger_when_0..) into a dict."""
+    return {
+        "company": form.get("company", ""), "agent_name": form.get("agent_name", ""),
+        "topics": [{"id": form.get(f"topic_id_{i}", ""), "name": form.get(f"topic_name_{i}", ""),
+                    "learn": form.get(f"topic_learn_{i}", "")} for i in range(cmp.MAX_TOPICS)],
+        "triggers": [{"id": form.get(f"trigger_id_{i}", ""), "when": form.get(f"trigger_when_{i}", ""),
+                      "severity": form.get(f"trigger_severity_{i}", "normal")}
+                     for i in range(cmp.MAX_TRIGGERS)],
+    }
+
+
+@app.get("/campaigns", response_class=HTMLResponse)
+def campaigns_page(request: Request):
+    with connect() as conn:
+        rows = db.list_campaigns(conn)
+        is_demo = q.overview(conn)["is_demo"]
+    return templates.TemplateResponse(request, "campaigns.html", {
+        "campaigns": rows, "ov": {"is_demo": is_demo}, "errors": [], "form": {}})
+
+
+@app.post("/campaigns")
+async def create_campaign(request: Request):
+    form = await request.form()
+    with connect() as conn:
+        try:
+            # A new campaign starts from the default topics and triggers, then gets edited.
+            cid = db.create_campaign(conn, form.get("name", ""), {
+                **cmp.DEFAULT_CAMPAIGN, "company": form.get("company", "")})
+        except cmp.CampaignError as e:
+            rows = db.list_campaigns(conn)
+            return templates.TemplateResponse(request, "campaigns.html", {
+                "campaigns": rows, "ov": {}, "errors": e.problems, "form": dict(form)}, status_code=400)
+    return RedirectResponse(f"/campaigns/{cid}?created=1", status_code=303)
+
+
+def _campaign_ctx(conn, campaign_id: str) -> dict:
+    versions = db.campaign_versions(conn, campaign_id)
+    if not versions:
+        raise HTTPException(404, "Campaign not found")
+    customers = db.list_customers(conn)
+    return {"campaign_id": campaign_id, "versions": versions, "current": versions[0],
+            "members": [c for c in customers if c["campaign_id"] == campaign_id],
+            "others": [c for c in customers if c["campaign_id"] != campaign_id],
+            "limits": LIMITS, "ov": {"is_demo": q.overview(conn)["is_demo"]}}
+
+
+@app.get("/campaigns/{campaign_id}", response_class=HTMLResponse)
+def campaign_page(request: Request, campaign_id: str, saved: int | None = None, created: int = 0):
+    with connect() as conn:
+        ctx = _campaign_ctx(conn, campaign_id)
+    return templates.TemplateResponse(request, "campaign.html", {
+        **ctx, "edit": ctx["current"], "errors": [], "saved": saved, "created": created})
+
+
+@app.post("/campaigns/{campaign_id}")
+async def save_campaign(request: Request, campaign_id: str):
+    form = await request.form()
+    data = form_version(form)
+    with connect() as conn:
+        ctx = _campaign_ctx(conn, campaign_id)
+        try:
+            before = ctx["current"]["version"]
+            number = db.save_campaign_version(conn, campaign_id, data)
+        except cmp.CampaignError as e:
+            return templates.TemplateResponse(request, "campaign.html", {
+                **ctx, "edit": data, "errors": e.problems, "saved": None, "created": 0}, status_code=400)
+    return RedirectResponse(f"/campaigns/{campaign_id}?saved={number if number != before else 0}",
+                            status_code=303)
+
+
+@app.post("/campaigns/{campaign_id}/customers")
+def move_customer(campaign_id: str, customer_id: str = Form(...)):
+    with connect() as conn:
+        if not db.set_customer_campaign(conn, customer_id, campaign_id):
+            raise HTTPException(404, "Campaign or customer not found")
+    return RedirectResponse(f"/campaigns/{campaign_id}", status_code=303)
 
 
 @app.post("/escalations/{ticket}/resolve")
@@ -122,16 +244,24 @@ def resolve(ticket: str, request: Request):
 # ---------- JSON API ----------
 
 @app.get("/api/overview")
-def api_overview():
+def api_overview(campaign: str | None = None, version: int | None = None):
     with connect() as conn:
-        return {"overview": q.overview(conn), "outcomes": q.outcomes(conn),
-                "topics": q.topic_sentiment(conn), "issue_categories": q.issue_categories(conn)}
+        scope = get_scope(conn, campaign, version)
+        return {"overview": q.overview(conn, scope), "outcomes": q.outcomes(conn, scope),
+                "topics": q.topic_sentiment(conn, scope),
+                "issue_categories": q.issue_categories(conn, scope)}
 
 
 @app.get("/api/calls")
-def api_calls(limit: int = 100):
+def api_calls(limit: int = 100, campaign: str | None = None, version: int | None = None):
     with connect() as conn:
-        return q.recent_calls(conn, min(limit, 500))
+        return q.recent_calls(conn, min(limit, 500), get_scope(conn, campaign, version))
+
+
+@app.get("/api/campaigns")
+def api_campaigns():
+    with connect() as conn:
+        return [{**c, "versions": db.campaign_versions(conn, c["id"])} for c in db.list_campaigns(conn)]
 
 
 @app.get("/api/calls/{call_id}")

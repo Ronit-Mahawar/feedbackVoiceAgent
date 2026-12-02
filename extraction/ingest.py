@@ -3,6 +3,9 @@
 Idempotent and retryable: the call row is written *before* extraction, so a failed or
 interrupted extraction leaves status 'failed'/'pending' and the next run picks it up.
 
+Post-call check (D37): extraction lists the escalation triggers the customer's words
+matched. Any matched trigger the agent didn't escalate live gets a `post_call` ticket.
+
 Usage:
     uv run python -m extraction.ingest                 # every call dir not yet extracted
     uv run python -m extraction.ingest calls/<id>      # one call
@@ -14,8 +17,10 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-from db.database import (calls_needing_extraction, connect, get_customer, save_escalations,
-                         save_feedback, set_extraction_status, upsert_call)
+import campaigns as cmp
+from db.database import (calls_needing_extraction, connect, get_campaign_version, get_customer,
+                         latest_campaign_version, save_escalations, save_feedback,
+                         set_extraction_status, upsert_call)
 from extraction.normalize import customer_word_count, normalize
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +30,38 @@ CALLS = ROOT / "calls"
 NO_CONVERSATION = {"customer_busy", "customer_declined", "wrong_person", "no_response",
                    "technical_failure"}
 MIN_CUSTOMER_WORDS = 5
+
+
+def call_campaign(conn, state: dict, customer: dict) -> dict:
+    """The campaign version the agent was given. Transcripts from before campaigns existed
+    have none, so they get the customer's campaign, version 1 (what the migration assumes)."""
+    if state.get("campaign_id") and state.get("campaign_version"):
+        cv = get_campaign_version(conn, state["campaign_id"], state["campaign_version"])
+        if cv:
+            return cv
+    cid = customer.get("campaign_id") or cmp.DEFAULT_CAMPAIGN_ID
+    return get_campaign_version(conn, cid, 1) or latest_campaign_version(conn, cid) or cmp.default_version()
+
+
+def missed_escalations(call_id: str, hits: list[dict], live: list[dict], cv: dict) -> list[dict]:
+    """Tickets for triggers the customer's words matched but the agent didn't escalate.
+
+    One ticket per trigger, with a ticket id derived from the call and trigger, so
+    re-ingesting never creates a second one. A live escalation saved without a trigger
+    (transcripts from before D37) is assumed to have covered everything.
+    """
+    if any(not e.get("trigger") for e in live):
+        return []
+    escalated = {e["trigger"] for e in live}
+    severity = {t["id"]: t["severity"] for t in cv["triggers"]} | {cmp.SAFETY_ID: "urgent"}
+    out, seen = [], set()
+    for h in hits:
+        if h["trigger"] in escalated or h["trigger"] in seen:
+            continue
+        seen.add(h["trigger"])
+        out.append({"ticket": f"PC-{call_id}-{h['trigger']}", "issue": h["summary"],
+                    "severity": severity.get(h["trigger"], "normal"), "trigger": h["trigger"]})
+    return out
 
 
 def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: bool = True) -> dict:
@@ -41,10 +78,12 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
         customer = get_customer(conn, raw["customer_id"])
         if customer is None:
             raise ValueError(f"{call_id}: unknown customer {raw['customer_id']}")
+        cv = call_campaign(conn, state, customer)
         upsert_call(conn, {
             "id": call_id, "customer_id": customer["id"], "channel": raw.get("channel", "unknown"),
             "duration_s": raw.get("duration_s"), "outcome": state.get("outcome"),
             "callback_time": state.get("callback_time"), "turns": turns,
+            "campaign_id": cv["campaign_id"], "campaign_version": cv["version"],
         })
         save_escalations(conn, call_id, state.get("escalations", []))
 
@@ -62,7 +101,7 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
             # Falls back to other models when the primary is overloaded (D35); MODEL is
             # whichever one actually answered.
             from extraction.extract import extract_with_fallback
-            fb, MODEL = extract_with_fallback(turns, customer)
+            fb, MODEL = extract_with_fallback(turns, customer, cv=cv)
         else:
             MODEL = getattr(extractor, "model", "injected")
             fb = extractor(turns, customer)
@@ -76,11 +115,14 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
             set_extraction_status(conn, call_id, "failed", f"{type(e).__name__}: {e}"[:500])
         return {"call_id": call_id, "status": "failed", "error": str(e)}
 
+    missed = missed_escalations(call_id, data.get("triggers_hit", []), state.get("escalations", []), cv)
     with connect() as conn:
         save_feedback(conn, call_id, data, MODEL, dropped)
+        save_escalations(conn, call_id, missed, source="post_call")
         set_extraction_status(conn, call_id, "done")
     return {"call_id": call_id, "status": "done", "model": MODEL, "sentiment": data["overall_sentiment"],
-            "issues": len(data["issues"]), "dropped_quotes": dropped}
+            "issues": len(data["issues"]), "dropped_quotes": dropped,
+            "post_call_tickets": [e["ticket"] for e in missed]}
 
 
 def main():
