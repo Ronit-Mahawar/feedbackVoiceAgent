@@ -68,12 +68,38 @@ def make_stt():
                 endpointing=100,           # Deepgram's recommendation for code-switching
             ),
         )
+    if provider == "sarvam" and os.getenv("SARVAM_STT_ENDPOINT", "realtime") == "realtime":
+        from pipecat.services.sarvam.stt import SarvamRealtimeSTTService
+        from pipecat.transcriptions.language import Language
+
+        from sarvam_stt import PrerollSarvamRealtimeSTTService
+
+        # The realtime endpoint sends partial transcripts while the customer is still
+        # talking, so a barge-in is noticed mid-sentence instead of after it (D40).
+        # Manual endpointing: our Silero VAD + Smart Turn still decide when a turn ends,
+        # and the last second of audio before the VAD fires is sent too, or the first
+        # word of every phrase is lost (D41, agent/sarvam_stt.py).
+        # Partials arrive in Devanagari even in translit mode; only finals are romanized,
+        # so the interruption word lists cover both scripts (agent/interruptions.py).
+        return PrerollSarvamRealtimeSTTService(
+            api_key=_need("SARVAM_API_KEY"),
+            settings=SarvamRealtimeSTTService.Settings(
+                model=os.getenv("SARVAM_STT_REALTIME_MODEL", "saaras:v4"),
+                mode=os.getenv("SARVAM_STT_MODE", "translit"),
+                # hi-IN, not auto: auto-detect garbled Hindi partials ("However, the
+                # lehenga"), while hi-IN still transcribed English sentences correctly.
+                language=Language.HI_IN,
+                stream_type="fast",
+            ),
+        )
     if provider == "sarvam":
         from pipecat.services.sarvam.stt import SarvamSTTService
 
+        # Legacy endpoint (SARVAM_STT_ENDPOINT=legacy): final transcripts only, after the
+        # customer stops speaking, so barge-in waits for the whole sentence.
         return SarvamSTTService(
             api_key=_need("SARVAM_API_KEY"),
-            model=os.getenv("SARVAM_STT_MODEL", "saaras:v3"),
+            settings=SarvamSTTService.Settings(model=os.getenv("SARVAM_STT_MODEL", "saaras:v3")),
             # translit = everything romanized, matching how the LLM is told to write (D15)
             mode=os.getenv("SARVAM_STT_MODE", "translit"),
         )

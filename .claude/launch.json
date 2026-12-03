@@ -2,22 +2,29 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "landing",
-      "runtimeExecutable": "python3",
+      "name": "site",
+      "runtimeExecutable": "pnpm",
       "runtimeArgs": [
-        "-m",
-        "http.server",
-        "8090",
-        "--bind",
-        "127.0.0.1",
-        "--directory",
-        "landing"
+        "--filter",
+        "site",
+        "dev"
       ],
-      "port": 8090,
-      "url": "http://127.0.0.1:8090"
+      "port": 3001,
+      "url": "http://localhost:3001"
     },
     {
-      "name": "dashboard",
+      "name": "app",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "--filter",
+        "dashboard",
+        "dev"
+      ],
+      "port": 5173,
+      "url": "http://localhost:5173"
+    },
+    {
+      "name": "api",
       "runtimeExecutable": "uv",
       "runtimeArgs": [
         "run",

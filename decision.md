@@ -562,23 +562,6 @@ Removed text is logged as `Dropped system-note text`. The stripper still tracks 
 
 **Resolves:** the open question in D36. Whether a rude delivery person is escalated is now each campaign's own trigger.
 
-## D38. One source for customer facts; test as a real customer record (decided by Ronit)
-
-**Context:** three voice calls on 2 Dec (`20261202-221025`, `-221031`, `-221121`) mixed two customers. `customer_facts()` had been hardcoded to "Ronit Mahawar" / "lehenga" for testing, but the scripted opener, extraction and dashboard still read customer `c001` (Priya Sharma, blender). The agent greeted "Ronit" right after the opener said "Priya", and asked about "fabric ya fitting" when the customer talked about the blender.
-
-| Question | Options | Chosen |
-|---|---|---|
-| Where the agent gets the customer's name and product | A: restore the record lookup and add a test customer · B: restore it and let `DEMO_NAME`/`DEMO_PRODUCT` override the record for testing | **A** |
-
-**How it's built:**
-- `customer_facts()` reads the customer record again, the same record as the opener, extraction and dashboard.
-- Test customer `c005` (Ronit Mahawar, lehenga, consented, Hinglish) is in `data/customers.json` and was upserted into `data/feedback.db`. It is in the default campaign `acme-feedback`. Start the bot with `CUSTOMER_ID=c005`.
-- The D37 prompt test now passes a full customer record and checks that the facts come from it.
-
-**Tradeoffs / to validate:**
-- `c005` is in the Acme campaign, whose topics are written for appliances. For a lehenga-specific call (fit, fabric), create a campaign in the dashboard and move `c005` into it.
-- `DEMO_NAME` and `DEMO_PRODUCT` in `.env` are still not read by any code.
-
 ## D38. Backchannels and noise must not derail the agent (decided by Ronit)
 
 **Decided by:** Ronit, 2026-12-02. Built the same day.
@@ -600,3 +583,138 @@ Removed text is logged as `Dropped system-note text`. The stripper still tracks 
 - **Not tried on a voice call yet.**
 - A real one- or two-word interruption ("stop", "ruko") no longer cuts the agent off; the customer has to wait or say more.
 - Interrupting now waits for STT words, so barge-in is a little slower (interim transcripts keep it short).
+
+---
+
+## D39. Frontend split like Bolna/Vapi: Next.js site, React dashboard, FastAPI as the API (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-02. Built the same day.
+
+**Problem:** the product needs a public face (landing page) and a dashboard that can leave localhost one day. D28's server-rendered Jinja dashboard has no login, and the landing page was plain HTML served from the dashboard. Bolna, Vapi and Bland all use the same shape: a Next.js marketing site, a React (Vite) dashboard behind a login, and a separate backend.
+
+| Choice | Chosen |
+|---|---|
+| Landing page | **Rebuilt in Next.js** (`apps/site`, static export) |
+| Dashboard | **React + Vite** (`apps/dashboard`) with Tailwind + shadcn/ui |
+| Login | **Clerk**, checked by FastAPI on every `/api` call |
+| Who gets in | **Only emails in `ALLOWED_EMAILS`** (not open sign-up) |
+| Jinja dashboard | **Kept until the React one matches it**, then removed |
+
+This replaces D28's "no JS build step" rule for the frontend. The Python side keeps it: `web/queries.py` is unchanged and feeds both the Jinja pages and the API.
+
+**How it's built:**
+- **API (`web/app.py`):** an `APIRouter` at `/api` covers every page and action: overview (with open issues, calls, callbacks, scope), call detail (with campaign version and latency), escalations + resolve, campaigns list/create/read/save/move customer. Validation errors come back as `400 {"code": "invalid", "problems": [...]}`.
+- **Login (`web/auth.py`):** `require_user` verifies the Clerk session JWT (RS256, keys from `CLERK_JWKS_URL`, cached), the issuer, `exp`, and `azp` against `DASHBOARD_ORIGINS`, then requires the `email` claim to be in `ALLOWED_EMAILS`. Errors carry a `code` the dashboard shows (`signed_out`, `expired`, `bad_token`, `no_email_claim`, `not_allowed`, `login_not_configured`). With no `CLERK_JWKS_URL` the API answers 503: there is no "auth off" switch. CORS allows only `DASHBOARD_ORIGINS`, bearer tokens only (no cookies).
+- **Dashboard:** Clerk's `<Show when="signed-in">` gate, then `/api/me` decides access. TanStack Query for data; every write refreshes the cache. In development Vite proxies `/api` to 127.0.0.1:8050, so no CORS is needed.
+- **Site:** the same markup and CSS as the old `landing/`; the canvas, waveforms and demo buttons are client components. Button targets come from `NEXT_PUBLIC_DEMO_URL` / `NEXT_PUBLIC_DASHBOARD_URL`.
+
+**Checked:** `tests/test_api_auth.py` (18 tests: good token, expired, wrong key, unknown `kid`, wrong issuer, wrong `azp`, email not on the list, no email claim, garbage token, login not configured, CORS, and each new endpoint including campaign validation). 111 tests pass. Both apps build and type-check. Screenshots of every dashboard page on demo data, with login replaced by a fixed user in a throwaway harness (not in the code). The Next.js page matches the old one pixel for pixel apart from the animation. The offline dialog was clicked through: still down, and recovered.
+
+**Tradeoffs / to validate:**
+- **Real Clerk sign-in not tried yet:** it needs Ronit's Clerk keys.
+- The Jinja pages are still unauthenticated and must stay on 127.0.0.1 (D28) until they're removed.
+- Clerk's session token has no email by default: the claim has to be added in Clerk (guide.md). Without it, everyone gets "no_email_claim".
+- Two frontends and Node tooling to maintain next to Python.
+
+---
+
+## D40. Barge-in from partial transcripts, with stop words (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day.
+
+**Problem:** in the demo calls on 2–3 Dec (`20261202-223753`, `20261203-000856`, `-000959`) the agent kept talking while the customer spoke, and "ruko" alone never stopped it. The log showed why: every interruption was decided on a *final* transcript (`interim_transcription=False`), about 50 ms after Smart Turn said the customer had finished. Sarvam's legacy endpoint (`saaras:v3`) sends no partial transcripts, so D38's 3-word rule could only fire once the whole sentence was over. D38 assumed interim transcripts would keep barge-in quick; this provider didn't send any. One-word stops were ignored by design (a D38 tradeoff). The late barge-in also cost a fake ticket: "it doesn't stop, it stops very late" was heard as "Ruk ke nahi raha. Badi late ruk" and became ESC-8860, "lehenga delivered three days late".
+
+| Option | Chosen |
+|---|---|
+| A. Sarvam's realtime endpoint, which sends partial transcripts while the customer talks | **Yes** |
+| B. Pause on any sound, then resume if it was only a backchannel | No (most custom work) |
+| C. Krisp interruption prediction (audio model) | No (licence; untested on Hinglish) |
+| D. Stop words that interrupt on their own; backchannels never count | **Yes**, with A |
+
+**How it's built:**
+- **STT (`agent/services.py`):** *(the manual endpointing below clipped the start of every phrase; fixed in D41)* `SarvamRealtimeSTTService`, model `saaras:v4`, `translit` mode, language `hi-IN`, `stream_type="fast"`, `endpointing="manual"`, so our Silero VAD + Smart Turn still decide when a turn ends. `SARVAM_STT_ENDPOINT=legacy` brings back the old service. `hi-IN` and not auto-detect: auto turned a Hindi partial into "However, the lehenga", while `hi-IN` still got English sentences right. *default*
+- **Turn start (`agent/interruptions.py`):** `StopWordsUserTurnStartStrategy` extends D38's MinWords strategy. While the agent talks:
+  - a stop word or phrase (ruko/ruk, wait, stop, hold, suniye, bas, hello, excuse, "ek minute", "nahi nahi", "no no") cuts it off on its own;
+  - otherwise it takes 3 words that aren't backchannels (haan, accha, theek, ok, yeah, hmm, ji…), so "haan haan accha theek hai" lets it carry on.
+  
+  When the agent is quiet, one word still starts a turn. The extra stop words beyond ruko/wait/stop/ek minute were chosen by Claude. *default*
+- **Both scripts:** Sarvam's partials arrive in Devanagari even in `translit` mode ("wait" → "वेट"); only the final is romanized. Every list has both.
+
+**Checked:**
+- A probe streamed Sarvam-TTS clips in real time through the realtime endpoint and the new rule:
+  - "Wait wait, stop…": the agent would stop **0.6 s** into a 2.8 s sentence, on "वेट";
+  - "Ruko ruko, ek minute…": **0.6 s** into 2.7 s, on "रुक";
+  - "Lehenga bahut tight tha…": **1.6 s** into 4.4 s, on "लहंगा बहुत टाइट";
+  - "Mujhe lagta hai ki delivery…": **1.1 s** into 2.7 s;
+  - "Haan haan, accha, theek hai": **no interruption**.
+  
+  Before, each would have stopped only after the sentence ended. Finals were correct in both English and Hinglish.
+- 28 tests in `tests/test_interruptions_d40.py` (stop words in both scripts, partials, backchannel runs, the count ignoring backchannels, one word when the agent is quiet, the STT settings, the legacy switch, the bot wiring). 139 tests pass, including D38's 7.
+
+**Tradeoffs / to validate:**
+- **Not tried on a voice call yet.** The probe used synthetic speech, not a real mic.
+- `saaras:v4` replaces `saaras:v3` for live transcription; Hinglish accuracy on real speech needs re-checking (D12).
+- A stop word inside a real sentence ("wait time was long") also interrupts. That's fine: it is speech meant for the agent.
+- Agent audio leaking back into the mic would now cut it off sooner; browser echo cancellation should prevent that.
+- **Not fixed here:** the agent still starts replying in the customer's mid-sentence pauses (Smart Turn ends a turn after a short pause). That is a separate decision.
+
+## D41. Keep the second of audio before speech starts, like other voice stacks (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03 ("like how other systems handle it"). Built the same day.
+
+**Problem:** after D40 the transcripts lost the start of almost every phrase. In the 13:10 demo (`20261203-131048`):
+
+| Said | Transcribed |
+|---|---|
+| "yes" | "Haan" |
+| "bahut bekar" | "Bekar" |
+| "fabric bahut bekar tha" | "Bahut bekaar tha" |
+
+One reply was also invented ("Stitching bahut bekar thi, dhage nikle hue the"), and it became ticket 1671. **Cause:** with `endpointing="manual"`, Sarvam drops all audio sent before `speech_start`, and our Silero VAD sends `speech_start` about 0.5–0.7 s after speech really begins. D40's probe missed it because it sent `speech_start` exactly at the first sample of speech.
+
+**What other systems do:** they make sure the transcriber hears the start of speech, in one of three ways.
+
+| Approach | Who | Result here |
+|---|---|---|
+| Stream all audio all the time; VAD only decides the turn end | LiveKit, Vapi, Pipecat with Deepgram | Correct finals, but `saaras:v4` **invents partial text in silence** ("तो आप लोग देख सकते हैं कि"). That text sticks to the next phrase and would cut the agent off for nothing. Rejected. |
+| Keep a buffer of audio from before the VAD fired (prefix padding) | OpenAI Realtime `prefix_padding_ms`, Pipecat's `SegmentedSTTService` | Correct finals, clean partials, no text in silence. **Chosen.** |
+| Let the provider's own VAD find speech (`endpointing="vad"`) | OpenAI `server_vad`, Sarvam `vad_signals` | Correct, but the final arrived about 1.3 s after speech ended, the slowest. |
+
+**How it's built:** `agent/sarvam_stt.py: PrerollSarvamRealtimeSTTService` extends Pipecat's `SarvamRealtimeSTTService` (still manual endpointing, so Silero VAD + Smart Turn decide turns). While no turn is open it keeps the last `SARVAM_STT_PREROLL_S` seconds of audio (default **1.0 s**) instead of sending it. On `VADUserStartedSpeakingFrame` it sends `speech_start` and then that buffer, then streams live audio as before. *1.0 s is a default chosen by Claude: it covers the measured 0.5–0.7 s VAD delay with margin.*
+
+**Checked** (the 13:10 phrases, Sarvam TTS with 3 s pauses, streamed in real time through the bot's real VAD + Smart Turn aggregator):
+
+| Setup | Yes | Bahut bekar | Fabric bahut bekar tha | Ek dum kamaal tha, mujhe lehenga… | Ruko ruko, ek minute |
+|---|---|---|---|---|---|
+| D40 (manual, no buffer) | Haan | Bakar | Bahut bekar tha | Kamaal tha. Lehenga… | Ruko. Minute. |
+| Legacy endpoint | Yes | Bahut bekaar | Fabric bahut baker tha | ✓ | ✓ |
+| **D41 pre-roll** | **Yes** | **Bahut bekar** | **Fabric bahut bekar tha** | **✓** | **✓** |
+
+- The D40 row reproduces the demo's errors, so the probe matches the real call.
+- With pre-roll the finals were 0.3–1 s sooner than the legacy endpoint.
+- Partials still arrive mid-speech ("रुको" while the customer is still saying it), so D40's barge-in keeps working.
+- 3 tests in `tests/test_sarvam_preroll_d41.py` check, with no network, that nothing is sent outside a turn, that exactly the last second goes right after `speech_start`, and that the buffer starts empty for the next phrase. 142 tests pass.
+
+**Tradeoffs / to validate:**
+- **Not tried on a real mic yet.** Real background noise inside the 1 s buffer could add a stray word at the start of a phrase.
+- Spelling still varies between turns ("bekar" / "baker"). The LLM reads both fine.
+- The fake tickets ESC-8860 and 1671 came from STT errors and are still in the database.
+
+## D42. One source for customer facts; test as a real customer record (decided by Ronit)
+
+*(First written as a second "D38" by mistake; renumbered.)*
+
+**Context:** three voice calls on 2 Dec (`20261202-221025`, `-221031`, `-221121`) mixed two customers. `customer_facts()` had been hardcoded to "Ronit Mahawar" / "lehenga" for testing, but the scripted opener, extraction and dashboard still read customer `c001` (Priya Sharma, blender). The agent greeted "Ronit" right after the opener said "Priya", and asked about "fabric ya fitting" when the customer talked about the blender.
+
+| Question | Options | Chosen |
+|---|---|---|
+| Where the agent gets the customer's name and product | A: restore the record lookup and add a test customer · B: restore it and let `DEMO_NAME`/`DEMO_PRODUCT` override the record for testing | **A** |
+
+**How it's built:**
+- `customer_facts()` reads the customer record again, the same record as the opener, extraction and dashboard.
+- Test customer `c005` (Ronit Mahawar, lehenga, consented, Hinglish) is in `data/customers.json` and was upserted into `data/feedback.db`. It is in the default campaign `acme-feedback`. Start the bot with `CUSTOMER_ID=c005`.
+- The D37 prompt test now passes a full customer record and checks that the facts come from it.
+
+**Tradeoffs / to validate:**
+- `c005` is in the Acme campaign, whose topics are written for appliances. For a lehenga-specific call (fit, fabric), create a campaign in the dashboard and move `c005` into it.
+- `DEMO_NAME` and `DEMO_PRODUCT` in `.env` are still not read by any code.

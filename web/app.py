@@ -1,47 +1,42 @@
-"""Feedback dashboard: server-rendered FastAPI + Jinja2, no JS build step (decision.md D28).
+"""Feedback dashboard: server-rendered FastAPI + Jinja2 pages (D28) and the JSON API for the
+React dashboard in apps/dashboard (D39). The Jinja pages stay until the React one matches them.
 
     uv run python -m web                                  # real data (data/feedback.db)
     FEEDBACK_DB=data/demo.db uv run python -m web         # demo data (run `python -m db.demo` first)
 
 Pages:  /  overview · /calls/{id} transcript + extracted feedback · /escalations
-        /landing/  Charcha landing page (static files in landing/; VOICE_DEMO_URL sets its demo link)
         /campaigns · /campaigns/{id}   what each business wants to learn and escalate (D37)
-API:    /api/overview · /api/calls · /api/calls/{id}   (same queries as the pages)
+API:    /api/...  same queries and actions as the pages, behind a Clerk login + email list (web/auth.py)
 
 The overview, escalations and API take ?campaign=<id>&version=<n> to narrow to one campaign.
 """
 import json
-import os
 import statistics
 from pathlib import Path
 
-from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
 
 import campaigns as cmp
 from db import database as db
 from db.database import ROOT, connect
 from web import queries as q
+from web.auth import dashboard_origins, require_user
 
 HERE = Path(__file__).resolve().parent
 CALLS_DIR = ROOT / "calls"
 
 app = FastAPI(title="Feedback calls")
+# The React dashboard (apps/dashboard) calls /api from its own origin once deployed;
+# in development Vite proxies /api, so this only matters later. Bearer tokens, no cookies.
+app.add_middleware(CORSMiddleware, allow_origins=dashboard_origins(), allow_credentials=False,
+                   allow_methods=["GET", "POST", "PUT"], allow_headers=["Authorization", "Content-Type"])
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
-
-@app.get("/landing/config.js", include_in_schema=False)
-def landing_config():
-    """Tells the landing page where its buttons go. Registered before the /landing mount so it wins;
-    opened as a plain file, the page falls back to the same local defaults."""
-    cfg = {"demoUrl": os.getenv("VOICE_DEMO_URL", "http://localhost:7860/client/"), "dashboardUrl": "/"}
-    return Response(f"window.CHARCHA_CONFIG = {json.dumps(cfg)};\n", media_type="text/javascript",
-                    headers={"Cache-Control": "no-store"})
-
-
-app.mount("/landing", StaticFiles(directory=ROOT / "landing", html=True), name="landing")
 
 # Jinja2Templates autoescapes .html templates: transcripts are customer speech, i.e.
 # untrusted input, so they must never be rendered as raw HTML (tested in test_phase4).
@@ -241,33 +236,135 @@ def resolve(ticket: str, request: Request):
                             status_code=303)
 
 
-# ---------- JSON API ----------
+# ---------- JSON API (React dashboard, D39) ----------
+# Same queries as the pages above. Every route needs a Clerk login on the email list (web/auth.py).
 
-@app.get("/api/overview")
+class CampaignIn(BaseModel):
+    name: str = ""
+    company: str = ""
+
+
+class TopicIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    learn: str = ""
+
+
+class TriggerIn(BaseModel):
+    id: str = ""
+    when: str = ""
+    severity: str = "normal"
+
+
+class VersionIn(BaseModel):
+    company: str = ""
+    agent_name: str = ""
+    topics: list[TopicIn] = []
+    triggers: list[TriggerIn] = []
+
+
+class CustomerMove(BaseModel):
+    customer_id: str
+
+
+def problems(e: cmp.CampaignError) -> HTTPException:
+    return HTTPException(400, {"code": "invalid", "problems": e.problems})
+
+
+api = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
+
+
+@api.get("/me")
+def api_me(user: dict = Depends(require_user)):
+    with connect() as conn:
+        return {**user, "is_demo": q.overview(conn)["is_demo"]}
+
+
+@api.get("/overview")
 def api_overview(campaign: str | None = None, version: int | None = None):
     with connect() as conn:
         scope = get_scope(conn, campaign, version)
-        return {"overview": q.overview(conn, scope), "outcomes": q.outcomes(conn, scope),
-                "topics": q.topic_sentiment(conn, scope),
-                "issue_categories": q.issue_categories(conn, scope)}
+        ov = q.overview(conn, scope)
+        topics, _ = topic_rows(q.topic_sentiment(conn, scope))
+        return {"overview": ov, "scope": scope, "sentiment_parts": sentiment_bar(ov),
+                "outcomes": q.outcomes(conn, scope), "topics": topics,
+                "issue_categories": q.issue_categories(conn, scope),
+                "open_issues": q.open_issues(conn, scope=scope), "calls": q.recent_calls(conn, 50, scope),
+                "callbacks": q.callbacks(conn, scope)}
 
 
-@app.get("/api/calls")
+@api.get("/calls")
 def api_calls(limit: int = 100, campaign: str | None = None, version: int | None = None):
     with connect() as conn:
         return q.recent_calls(conn, min(limit, 500), get_scope(conn, campaign, version))
 
 
-@app.get("/api/campaigns")
+@api.get("/calls/{call_id}")
+def api_call(call_id: str):
+    with connect() as conn:
+        call = q.call_detail(conn, call_id)
+        if call is None:
+            raise HTTPException(404, "Call not found")
+        cv = (db.get_campaign_version(conn, call["campaign_id"], call["campaign_version"])
+              if call.get("campaign_id") else None)
+    return {**call, "cv": cv, "latency": latency_stats(call_id)}
+
+
+@api.get("/escalations")
+def api_escalations(campaign: str | None = None):
+    with connect() as conn:
+        scope = get_scope(conn, campaign, None)
+        return {"escalations": q.escalations(conn, scope), "scope": scope}
+
+
+@api.post("/escalations/{ticket}/resolve")
+def api_resolve(ticket: str):
+    with connect() as conn:
+        changed = q.resolve_escalation(conn, ticket)
+    return {"ticket": ticket, "resolved": changed}
+
+
+@api.get("/campaigns")
 def api_campaigns():
     with connect() as conn:
         return [{**c, "versions": db.campaign_versions(conn, c["id"])} for c in db.list_campaigns(conn)]
 
 
-@app.get("/api/calls/{call_id}")
-def api_call(call_id: str):
+@api.post("/campaigns", status_code=201)
+def api_create_campaign(body: CampaignIn):
     with connect() as conn:
-        call = q.call_detail(conn, call_id)
-    if call is None:
-        raise HTTPException(404, "Call not found")
-    return call
+        try:
+            cid = db.create_campaign(conn, body.name, {**cmp.DEFAULT_CAMPAIGN, "company": body.company})
+        except cmp.CampaignError as e:
+            raise problems(e)
+    return {"id": cid}
+
+
+@api.get("/campaigns/{campaign_id}")
+def api_campaign(campaign_id: str):
+    with connect() as conn:
+        ctx = _campaign_ctx(conn, campaign_id)
+    ctx.pop("ov")
+    return {**ctx, "limits": {**LIMITS, "severities": list(cmp.SEVERITIES)}}
+
+
+@api.put("/campaigns/{campaign_id}")
+def api_save_campaign(campaign_id: str, body: VersionIn):
+    with connect() as conn:
+        before = _campaign_ctx(conn, campaign_id)["current"]["version"]
+        try:
+            number = db.save_campaign_version(conn, campaign_id, body.model_dump())
+        except cmp.CampaignError as e:
+            raise problems(e)
+    return {"version": number, "changed": number != before}
+
+
+@api.post("/campaigns/{campaign_id}/customers")
+def api_move_customer(campaign_id: str, body: CustomerMove):
+    with connect() as conn:
+        if not db.set_customer_campaign(conn, body.customer_id, campaign_id):
+            raise HTTPException(404, "Campaign or customer not found")
+    return {"customer_id": body.customer_id, "campaign_id": campaign_id}
+
+
+app.include_router(api)

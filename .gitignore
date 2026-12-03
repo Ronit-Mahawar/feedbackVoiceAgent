@@ -5,3 +5,12 @@ spike/audio/
 spike/results/
 calls/
 data/*.db
+
+# Frontend (apps/, D39)
+node_modules/
+apps/*/dist/
+apps/site/out/
+.next/
+.env.local
+*.tsbuildinfo
+next-env.d.ts

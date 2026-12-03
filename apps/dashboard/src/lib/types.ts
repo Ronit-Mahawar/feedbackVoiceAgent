@@ -1,0 +1,136 @@
+// Shapes of the JSON API responses (web/app.py, web/queries.py).
+
+export type Sentiment = 'positive' | 'negative' | 'neutral' | 'mixed' | 'unknown' | null
+
+export interface Me { id: string; email: string; is_demo: boolean }
+
+export interface CampaignVersionSummary { version: number; created_at: string; calls: number }
+
+export interface Scope {
+  campaign: string | null
+  version: number | null
+  campaigns: { id: string; name: string }[]
+  versions: CampaignVersionSummary[]
+  name?: string
+}
+
+export interface Overview {
+  calls: number
+  with_feedback: number
+  feedback_rate: number
+  rating_avg: number | null
+  rating_n: number
+  sentiment: Record<string, number>
+  recommend_yes_pct: number | null
+  recommend_asked: number
+  open_escalations: number
+  pending_callbacks: number
+  extraction: Record<string, number>
+  is_demo: boolean
+}
+
+export interface CallRow {
+  id: string
+  created_at: string
+  channel: string
+  duration_s: number | null
+  outcome: string | null
+  outcome_label: string
+  callback_time: string | null
+  extraction_status: string
+  name: string
+  product: string
+  overall_sentiment: Sentiment
+  overall_rating: number | null
+  summary: string | null
+}
+
+export interface OverviewResponse {
+  overview: Overview
+  scope: Scope
+  sentiment_parts: { key: 'positive' | 'middle' | 'negative'; label: string; n: number; pct: number }[]
+  topics: {
+    label: string; negative: number; positive: number; middle: number; mixed: number; neutral: number
+    w_neg: number; w_mid: number; w_pos: number
+  }[]
+  issue_categories: { label: string; open: number; high: number; total: number }[]
+  outcomes: { label: string; n: number }[]
+  open_issues: {
+    call_id: string; name: string; product: string; created_at: string
+    description: string; category_label: string; severity: string
+  }[]
+  calls: CallRow[]
+  callbacks: { call_id: string; created_at: string; callback_time: string; name: string; phone: string }[]
+}
+
+export interface Escalation {
+  ticket: string
+  call_id: string
+  severity: string
+  source: string
+  trigger: string | null
+  issue: string
+  status: string
+  created_at: string
+  name: string
+  phone: string
+  product: string
+}
+
+export interface Topic { id: string; name: string; learn: string }
+export interface Trigger { id: string; when: string; severity: string }
+
+export interface CampaignVersion {
+  campaign_id: string
+  version: number
+  name: string
+  created_at: string
+  company: string
+  agent_name: string
+  topics: Topic[]
+  triggers: Trigger[]
+  calls?: number
+}
+
+export interface CallDetail extends CallRow {
+  phone: string
+  turns: { speaker: 'agent' | 'customer' | 'system'; text: string }[]
+  extraction_error: string | null
+  campaign_id: string | null
+  campaign_version: number | null
+  cv: CampaignVersion | null
+  latency: { n: number; median: number; p90: number; max: number } | null
+  feedback: null | {
+    model: string
+    extracted_at: string
+    dropped_quotes: number
+    summary: string
+    overall_sentiment: Sentiment
+    overall_rating: number | null
+    would_recommend: string | null
+    feedback_depth: string | null
+    languages: string[]
+    follow_up_needed: number
+    follow_up_reason: string | null
+    topics: { topic: string; label: string; sentiment: Sentiment; summary: string; quote: string | null }[]
+    issues: { description: string; severity: string; resolved: boolean | number }[]
+    triggers_hit: { trigger: string; summary: string; quote: string }[]
+    suggestions: string[]
+  }
+  escalations: { ticket: string; source: string; severity: string; issue: string; status: string }[]
+}
+
+export interface CampaignListItem {
+  id: string; name: string; created_at: string; version: number; customers: number; calls: number
+}
+
+export interface Customer { id: string; name: string; product: string; campaign_id: string }
+
+export interface CampaignDetail {
+  campaign_id: string
+  versions: CampaignVersion[]
+  current: CampaignVersion
+  members: Customer[]
+  others: Customer[]
+  limits: { topics: number; triggers: number; name: number; text: number; safety: string; severities: string[] }
+}

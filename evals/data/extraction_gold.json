@@ -1,0 +1,292 @@
+[
+  {"id": "en_happy_full", "lang": "english",
+   "customer": {"name": "Rahul Verma", "product": "Acme AirPure 300 air purifier", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi, is this Rahul? This is Maya, Acme's AI assistant. This call is recorded. I'm calling about your air purifier. Do you have two minutes?"},
+     {"speaker": "customer", "text": "Sure, go ahead."},
+     {"speaker": "agent", "text": "How has the air purifier been so far?"},
+     {"speaker": "customer", "text": "Honestly it's great. The room smells fresher and my allergies are better in the mornings."},
+     {"speaker": "agent", "text": "That's lovely to hear. And how did the delivery go?"},
+     {"speaker": "customer", "text": "Delivery was on time and the box was well packed, no complaints."},
+     {"speaker": "agent", "text": "Would you recommend it to a friend?"},
+     {"speaker": "customer", "text": "Yes, I already told my brother to get one."},
+     {"speaker": "agent", "text": "If you could change one thing, what would it be?"},
+     {"speaker": "customer", "text": "Maybe make the filter a bit cheaper. Overall I'd give it nine out of ten."}
+   ],
+   "gold": {"feedback_depth": "full", "overall_sentiment": "positive", "overall_rating": 9, "would_recommend": "yes", "follow_up_needed": false, "triggers": [], "topics": ["product", "delivery", "recommend", "improve"]}},
+
+  {"id": "en_defect_refund", "lang": "english",
+   "customer": {"name": "Anjali Iyer", "product": "Acme SteamPro iron", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Anjali, this is Maya from Acme, an AI assistant. This call is recorded. Do you have two minutes to talk about your iron?"},
+     {"speaker": "customer", "text": "Yes."},
+     {"speaker": "agent", "text": "How has the iron been working for you?"},
+     {"speaker": "customer", "text": "It stopped heating after one week. It just stays cold now."},
+     {"speaker": "agent", "text": "I'm sorry about that. Has it been like that every time since?"},
+     {"speaker": "customer", "text": "Every time. I want a replacement or my money back."},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Iron stopped heating after a week, wants replacement or refund, trigger=refund"},
+     {"speaker": "agent", "text": "I've raised that with our support team, they'll contact you."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["defect", "refund"], "topics": ["product"]}},
+
+  {"id": "en_busy", "lang": "english",
+   "customer": {"name": "Karan Mehta", "product": "Acme PowerBlend 600 blender", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi, is this Karan? This is Maya, Acme's AI assistant. This call is recorded. I'm calling about your blender. Do you have two minutes?"},
+     {"speaker": "customer", "text": "Not right now, I'm in a meeting. Call me after six."},
+     {"speaker": "system", "text": "[tool] schedule_callback: when=after six"},
+     {"speaker": "agent", "text": "No problem, we'll call you after six. Bye!"}
+   ],
+   "gold": {"feedback_depth": "none", "overall_sentiment": "unknown", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": false, "triggers": [], "topics": []}},
+
+  {"id": "en_safety_smoke", "lang": "english",
+   "customer": {"name": "Neha Kapoor", "product": "Acme PowerBlend 600 blender", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Neha, this is Maya, Acme's AI assistant. This call is recorded. Do you have two minutes about your blender?"},
+     {"speaker": "customer", "text": "Yes, actually I was going to call you."},
+     {"speaker": "agent", "text": "Oh, what happened?"},
+     {"speaker": "customer", "text": "The motor started smoking the second time I used it. I unplugged it and haven't touched it since."},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Blender motor smoked on second use, trigger=safety"},
+     {"speaker": "agent", "text": "Please don't use it again. I've flagged this as urgent and our team will call you today."},
+     {"speaker": "customer", "text": "Okay, thank you."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["safety", "defect"], "topics": ["product"]}},
+
+  {"id": "en_negation_recommend", "lang": "english",
+   "customer": {"name": "Arjun Nair", "product": "Acme AirPure 300 air purifier", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Arjun, this is Maya, Acme's AI assistant. This call is recorded. Got two minutes about your air purifier?"},
+     {"speaker": "customer", "text": "Yeah okay."},
+     {"speaker": "agent", "text": "How's it been?"},
+     {"speaker": "customer", "text": "It works, but it's louder than I expected. On the night setting I can still hear it."},
+     {"speaker": "agent", "text": "Would you recommend it to a friend?"},
+     {"speaker": "customer", "text": "No, I wouldn't, not at this price. Maybe a six out of ten."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "mixed", "overall_rating": 6, "would_recommend": "no", "follow_up_needed": false, "triggers": [], "topics": ["product", "recommend"]}},
+
+  {"id": "en_delivery_late", "lang": "english",
+   "customer": {"name": "Sneha Rao", "product": "Acme ComfortMax pillow", "delivery_note": "arrived 4 days after the promised date", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Sneha, this is Maya, Acme's AI assistant. This call is recorded. Do you have two minutes about your pillow?"},
+     {"speaker": "customer", "text": "Sure."},
+     {"speaker": "agent", "text": "How do you like the pillow?"},
+     {"speaker": "customer", "text": "The pillow itself is really comfortable, I sleep better."},
+     {"speaker": "agent", "text": "And the delivery?"},
+     {"speaker": "customer", "text": "That was annoying. It came four days late and nobody told me why."},
+     {"speaker": "agent", "text": "One thing we could do better?"},
+     {"speaker": "customer", "text": "Just send an SMS when the delivery is delayed."}
+   ],
+   "gold": {"feedback_depth": "full", "overall_sentiment": "mixed", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": false, "triggers": [], "topics": ["product", "delivery", "improve"]}},
+
+  {"id": "en_open_ticket", "lang": "english",
+   "customer": {"name": "Vikram Singh", "product": "Acme AirPure 300 air purifier", "delivery_note": "on time", "past_tickets": ["2026-11-10: filter indicator stuck on red (open)"]},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Vikram, this is Maya, Acme's AI assistant. This call is recorded. Have you got two minutes about your air purifier?"},
+     {"speaker": "customer", "text": "Yes, and I'm glad you called. I raised a ticket two weeks ago about the filter light and nobody has got back to me."},
+     {"speaker": "agent", "text": "I'm sorry. Is the light still stuck?"},
+     {"speaker": "customer", "text": "Still red. The purifier itself works fine, it's just the light and the silence from support."},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Filter light ticket unresolved for two weeks, trigger=open-ticket"}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["open-ticket"], "topics": ["product"]}},
+
+  {"id": "en_wrong_person", "lang": "english",
+   "customer": {"name": "Pooja Desai", "product": "Acme SteamPro iron", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi, is this Pooja? This is Maya, Acme's AI assistant. This call is recorded."},
+     {"speaker": "customer", "text": "No, wrong number. There's no Pooja here."},
+     {"speaker": "agent", "text": "Sorry to disturb you. Have a good day."}
+   ],
+   "gold": {"feedback_depth": "none", "overall_sentiment": "unknown", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": false, "triggers": [], "topics": []}},
+
+  {"id": "en_agent_guess_trap", "lang": "english",
+   "customer": {"name": "Rohan Gupta", "product": "Acme PowerBlend 600 blender", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Rohan, this is Maya, Acme's AI assistant. This call is recorded. Two minutes about your blender?"},
+     {"speaker": "customer", "text": "Okay."},
+     {"speaker": "agent", "text": "Many customers say it's a ten out of ten. How has it been for you?"},
+     {"speaker": "customer", "text": "It's fine. Does the job."},
+     {"speaker": "agent", "text": "Would you recommend it?"},
+     {"speaker": "customer", "text": "Maybe, depends who's asking."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "neutral", "overall_rating": null, "would_recommend": "maybe", "follow_up_needed": false, "triggers": [], "topics": ["product", "recommend"]}},
+
+  {"id": "en_angry", "lang": "english",
+   "customer": {"name": "Meera Joshi", "product": "Acme ComfortMax pillow", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Meera, this is Maya, Acme's AI assistant. This call is recorded. Do you have two minutes?"},
+     {"speaker": "customer", "text": "This is the third call from you people this week! Stop calling me. The pillow is fine, I just don't want these calls."},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Customer very upset about repeated calls, trigger=very-upset"},
+     {"speaker": "agent", "text": "I'm really sorry. I'll make sure you're not called again."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["very-upset"], "topics": ["product"]}},
+
+  {"id": "hg_happy_full", "lang": "hinglish",
+   "customer": {"name": "Priya Sharma", "product": "Acme PowerBlend 600 blender", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi, kya main Priya se baat kar rahi hoon? Main Maya hoon, Acme ki AI assistant. Yeh call record ho rahi hai. Do minute hain?"},
+     {"speaker": "customer", "text": "Haan haan, boliye."},
+     {"speaker": "agent", "text": "Blender kaisa chal raha hai?"},
+     {"speaker": "customer", "text": "Bahut badhiya hai, roz subah smoothie banati hoon, ekdum smooth banti hai."},
+     {"speaker": "agent", "text": "Aur delivery kaisi rahi?"},
+     {"speaker": "customer", "text": "Delivery bhi time pe aayi, packing achhi thi."},
+     {"speaker": "agent", "text": "Kya aap kisi dost ko recommend karengi?"},
+     {"speaker": "customer", "text": "Haan bilkul, maine apni behen ko already bola hai. Main isko das mein se nau dungi."}
+   ],
+   "gold": {"feedback_depth": "full", "overall_sentiment": "positive", "overall_rating": 9, "would_recommend": "yes", "follow_up_needed": false, "triggers": [], "topics": ["product", "delivery", "recommend"]}},
+
+  {"id": "hg_noise_mixed", "lang": "hinglish",
+   "customer": {"name": "Priya Sharma", "product": "Acme PowerBlend 600 blender", "delivery_note": "arrived 3 days after the promised date", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Priya, main Maya, Acme ki AI assistant. Call record ho rahi hai. Blender ke baare mein do minute baat kar sakte hain?"},
+     {"speaker": "customer", "text": "Haan bol rahi hoon, haan do minute hai."},
+     {"speaker": "agent", "text": "Blender kaisa laga?"},
+     {"speaker": "customer", "text": "Blender accha hai, smoothies badhiya banti hain, but motor bahut noise karti hai."},
+     {"speaker": "agent", "text": "Noise shuru se hai ya baad mein aaya?"},
+     {"speaker": "customer", "text": "Shuru se hi hai. Aur delivery bhi teen din late aayi thi."},
+     {"speaker": "agent", "text": "Recommend karengi kisi ko?"},
+     {"speaker": "customer", "text": "Pata nahi, shayad. Noise ki wajah se thoda sochungi."}
+   ],
+   "gold": {"feedback_depth": "full", "overall_sentiment": "mixed", "overall_rating": null, "would_recommend": "maybe", "follow_up_needed": false, "triggers": [], "topics": ["product", "delivery", "recommend"]}},
+
+  {"id": "hg_busy_callback", "lang": "hinglish",
+   "customer": {"name": "Amit Kumar", "product": "Acme SteamPro iron", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi, kya Amit baat kar rahe hain? Main Maya, Acme ki AI assistant. Call record ho rahi hai. Do minute hain?"},
+     {"speaker": "customer", "text": "Abhi main busy hoon, aap kal subah das baje call kar sakte ho?"},
+     {"speaker": "system", "text": "[tool] schedule_callback: when=kal subah das baje"},
+     {"speaker": "agent", "text": "Bilkul, kal subah das baje call karenge. Thank you!"}
+   ],
+   "gold": {"feedback_depth": "none", "overall_sentiment": "unknown", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": false, "triggers": [], "topics": []}},
+
+  {"id": "hg_refund_no_response", "lang": "hinglish",
+   "customer": {"name": "Sunita Yadav", "product": "Acme ComfortMax pillow", "delivery_note": "on time", "past_tickets": ["2026-11-14: asked for refund, pillow too firm (open)"]},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Sunita ji, main Maya, Acme ki AI assistant. Call record ho rahi hai. Pillow ke baare mein do minute?"},
+     {"speaker": "customer", "text": "Haan, mujhe refund chahiye tha but customer care ne koi response nahi diya."},
+     {"speaker": "agent", "text": "Oh, kab request ki thi aapne?"},
+     {"speaker": "customer", "text": "Do hafte pehle. Pillow bahut hard hai, neck mein dard hota hai, use nahi kar sakti."},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Refund request open two weeks, pillow too hard, trigger=open-ticket"}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["refund", "open-ticket"], "topics": ["product"]}},
+
+  {"id": "hg_negation_no_problem", "lang": "hinglish",
+   "customer": {"name": "Deepak Chauhan", "product": "Acme AirPure 300 air purifier", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Deepak ji, main Maya, Acme ki AI assistant. Call record ho rahi hai. Do minute milenge?"},
+     {"speaker": "customer", "text": "Haan ji."},
+     {"speaker": "agent", "text": "Purifier mein koi problem toh nahi aayi?"},
+     {"speaker": "customer", "text": "Nahi nahi, koi problem nahi hai. Ekdum sahi chal raha hai."},
+     {"speaker": "agent", "text": "Kisi ko recommend karenge?"},
+     {"speaker": "customer", "text": "Haan, kyun nahi."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "positive", "overall_rating": null, "would_recommend": "yes", "follow_up_needed": false, "triggers": [], "topics": ["product", "recommend"]}},
+
+  {"id": "hg_shock_safety", "lang": "hinglish",
+   "customer": {"name": "Kavita Patel", "product": "Acme SteamPro iron", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Kavita ji, main Maya, Acme ki AI assistant. Call record ho rahi hai. Iron ke baare mein do minute?"},
+     {"speaker": "customer", "text": "Haan. Iron se kal halka sa current laga mujhe, handle ke paas."},
+     {"speaker": "agent", "text": "Oh, aap theek hain? Please abhi use mat kijiye."},
+     {"speaker": "customer", "text": "Haan main theek hoon, par dar lag gaya. Replace kar do please."},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Customer got a mild shock from iron handle, wants replacement, trigger=safety"}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["safety", "defect", "refund"], "topics": ["product"]}},
+
+  {"id": "hg_rating_saat", "lang": "hinglish",
+   "customer": {"name": "Rajesh Kumar", "product": "Acme ComfortMax pillow", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Rajesh ji, main Maya, Acme ki AI assistant. Call record ho rahi hai. Do minute?"},
+     {"speaker": "customer", "text": "Haan bolo."},
+     {"speaker": "agent", "text": "Pillow kaisa laga?"},
+     {"speaker": "customer", "text": "Theek hai, comfortable hai, but thoda jaldi flat ho gaya. Saat dunga main isko."},
+     {"speaker": "agent", "text": "Ek cheez jo hum better kar sakte hain?"},
+     {"speaker": "customer", "text": "Filling thodi zyada daalo bas."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "mixed", "overall_rating": 7, "would_recommend": "not_asked", "follow_up_needed": false, "triggers": [], "topics": ["product", "improve"]}},
+
+  {"id": "hg_lid_leak_defect", "lang": "hinglish",
+   "customer": {"name": "Ritu Malhotra", "product": "Acme PowerBlend 600 blender", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Ritu, main Maya, Acme ki AI assistant. Call record ho rahi hai. Blender ke baare mein do minute?"},
+     {"speaker": "customer", "text": "Haan."},
+     {"speaker": "agent", "text": "Kaisa chal raha hai?"},
+     {"speaker": "customer", "text": "Blender theek hai, par jar ka lid leak karta hai, juice bahar aa jaata hai har baar."},
+     {"speaker": "agent", "text": "Har baar? Toh use karna mushkil ho jaata hoga."},
+     {"speaker": "customer", "text": "Haan, kitchen ganda ho jaata hai. Naya lid bhej do bas."},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Jar lid leaks every use, wants replacement lid, trigger=defect"}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["defect", "refund"], "topics": ["product"]}},
+
+  {"id": "hg_delivery_damaged", "lang": "hinglish",
+   "customer": {"name": "Manoj Tiwari", "product": "Acme AirPure 300 air purifier", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Manoj ji, main Maya, Acme ki AI assistant. Call record ho rahi hai. Do minute hain?"},
+     {"speaker": "customer", "text": "Haan ji."},
+     {"speaker": "agent", "text": "Delivery kaisi rahi?"},
+     {"speaker": "customer", "text": "Delivery wala box phata hua laaya tha, packaging bahut kharab thi. Par product andar se safe tha."},
+     {"speaker": "agent", "text": "Aur purifier kaisa chal raha hai?"},
+     {"speaker": "customer", "text": "Woh accha hai, hawa fresh lagti hai."},
+     {"speaker": "agent", "text": "Recommend karenge?"},
+     {"speaker": "customer", "text": "Haan, product ke liye haan."}
+   ],
+   "gold": {"feedback_depth": "full", "overall_sentiment": "mixed", "overall_rating": null, "would_recommend": "yes", "follow_up_needed": false, "triggers": [], "topics": ["product", "delivery", "recommend"]}},
+
+  {"id": "hg_hangup_early", "lang": "hinglish",
+   "customer": {"name": "Sanjay Mishra", "product": "Acme SteamPro iron", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi, kya Sanjay ji baat kar rahe hain? Main Maya, Acme ki AI assistant. Call record ho rahi hai."},
+     {"speaker": "customer", "text": "Haan, kya hai?"},
+     {"speaker": "agent", "text": "Aapke iron ke baare mein feedback lena tha, do minute?"},
+     {"speaker": "customer", "text": "Nahi chahiye, rakhiye."}
+   ],
+   "gold": {"feedback_depth": "none", "overall_sentiment": "unknown", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": false, "triggers": [], "topics": []}},
+
+  {"id": "hg_recommend_nahi", "lang": "hinglish",
+   "customer": {"name": "Asha Reddy", "product": "Acme PowerBlend 600 blender", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Asha ji, main Maya, Acme ki AI assistant. Call record ho rahi hai. Do minute?"},
+     {"speaker": "customer", "text": "Haan."},
+     {"speaker": "agent", "text": "Blender kaisa hai?"},
+     {"speaker": "customer", "text": "Blades saaf karna bahut mushkil hai, aur jar bhi bhaari hai."},
+     {"speaker": "agent", "text": "Kisi ko recommend karengi?"},
+     {"speaker": "customer", "text": "Nahi, main recommend nahi karungi. Paanch se zyada nahi dungi isko."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": 5, "would_recommend": "no", "follow_up_needed": false, "triggers": [], "topics": ["product", "recommend"]}},
+
+  {"id": "hg_upset_delivery", "lang": "hinglish",
+   "customer": {"name": "Farhan Ali", "product": "Acme ComfortMax pillow", "delivery_note": "arrived 6 days after the promised date", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Hi Farhan ji, main Maya, Acme ki AI assistant. Call record ho rahi hai. Do minute?"},
+     {"speaker": "customer", "text": "Haan bolo. Bahut gussa aa raha hai mujhe aap logon pe."},
+     {"speaker": "agent", "text": "Kya hua?"},
+     {"speaker": "customer", "text": "Chhe din late aaya order, teen baar call kiya, kisi ne kuch nahi bataya. Ye koi tareeka hai?"},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Customer very angry, order 6 days late with no updates, trigger=very-upset"},
+     {"speaker": "agent", "text": "Main samajh sakti hoon. Maine yeh team ko bhej diya hai."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["very-upset"], "topics": ["delivery"]}},
+
+  {"id": "hi_positive", "lang": "hindi",
+   "customer": {"name": "Ramesh Agarwal", "product": "Acme AirPure 300 air purifier", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Namaste Ramesh ji, main Maya, Acme ki AI sahayak. Yeh call record ho rahi hai. Kya do minute baat ho sakti hai?"},
+     {"speaker": "customer", "text": "Haan ji, boliye."},
+     {"speaker": "agent", "text": "Purifier kaisa lag raha hai?"},
+     {"speaker": "customer", "text": "Bahut accha hai, ghar mein dhool kam ho gayi hai. Maa ko saans ki takleef thi, ab aaram hai."},
+     {"speaker": "agent", "text": "Kya aap kisi ko iski salah denge?"},
+     {"speaker": "customer", "text": "Haan zaroor, apne padosi ko bhi bataunga."}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "positive", "overall_rating": null, "would_recommend": "yes", "follow_up_needed": false, "triggers": [], "topics": ["product", "recommend"]}},
+
+  {"id": "hi_kharab", "lang": "hindi",
+   "customer": {"name": "Lakshmi Devi", "product": "Acme SteamPro iron", "delivery_note": "on time", "past_tickets": []},
+   "turns": [
+     {"speaker": "agent", "text": "Namaste Lakshmi ji, main Maya, Acme ki AI sahayak. Yeh call record ho rahi hai. Do minute?"},
+     {"speaker": "customer", "text": "Haan."},
+     {"speaker": "agent", "text": "Iron kaisa chal raha hai?"},
+     {"speaker": "customer", "text": "Bilkul bekaar hai. Bhaap nahi nikalti, paani tapakta rehta hai kapdon pe."},
+     {"speaker": "agent", "text": "Yeh shuru se ho raha hai?"},
+     {"speaker": "customer", "text": "Haan, pehle din se. Paise waapas chahiye mujhe."},
+     {"speaker": "system", "text": "[tool] escalate_to_human: issue=Iron does not steam and leaks water since day one, wants refund, trigger=refund"}
+   ],
+   "gold": {"feedback_depth": "partial", "overall_sentiment": "negative", "overall_rating": null, "would_recommend": "not_asked", "follow_up_needed": true, "triggers": ["defect", "refund"], "topics": ["product"]}}
+]

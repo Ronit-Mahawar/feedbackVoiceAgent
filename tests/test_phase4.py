@@ -9,6 +9,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 
+def signed_in_client():
+    """The API needs a Clerk login (tested in test_api_auth); these tests are about the data."""
+    from web.app import app
+    from web.auth import require_user
+    app.dependency_overrides[require_user] = lambda: {"id": "user_test", "email": "owner@example.com"}
+    return TestClient(app)
+
+
 @pytest.fixture()
 def demo(tmp_path, monkeypatch):
     db = tmp_path / "demo.db"
@@ -16,15 +24,17 @@ def demo(tmp_path, monkeypatch):
     from db import demo as demo_mod
     demo_mod.build(db)
     demo_mod.check_quotes(db)
+    yield signed_in_client()
     from web.app import app
-    return TestClient(app)
+    app.dependency_overrides.clear()
 
 
 @pytest.fixture()
 def empty(tmp_path, monkeypatch):
     monkeypatch.setenv("FEEDBACK_DB", str(tmp_path / "empty.db"))
+    yield signed_in_client()
     from web.app import app
-    return TestClient(app)
+    app.dependency_overrides.clear()
 
 
 def test_overview_numbers_match_demo_data(demo):
@@ -95,17 +105,3 @@ def test_latency_panel_reads_voice_logs(demo, tmp_path, monkeypatch):
     monkeypatch.setattr(webapp, "CALLS_DIR", tmp_path)
     html = demo.get(f"/calls/{call_id}").text
     assert "Response latency" in html and "850 ms" in html  # median of 700/800/900/2100
-
-
-def test_landing_page_served_with_config(empty, monkeypatch):
-    page = empty.get("/landing/")
-    assert page.status_code == 200 and "charcha" in page.text.lower()
-    assert 'data-link="demo"' in page.text and 'src="config.js"' in page.text
-    assert empty.get("/landing/landing.css").status_code == 200
-    assert empty.get("/landing/landing.js").status_code == 200
-    cfg = empty.get("/landing/config.js")
-    assert cfg.status_code == 200 and cfg.headers["content-type"].startswith("text/javascript")
-    assert '"dashboardUrl": "/"' in cfg.text and "localhost:7860/client/" in cfg.text
-    monkeypatch.setenv("VOICE_DEMO_URL", "https://demo.example.test/client/")
-    assert "https://demo.example.test/client/" in empty.get("/landing/config.js").text
-    assert empty.get("/landing", follow_redirects=False).status_code in (307, 308)

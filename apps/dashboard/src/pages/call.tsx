@@ -1,0 +1,136 @@
+import { Fragment } from 'react'
+import { Link, useParams } from 'react-router'
+import { Empty, Panel, Quote, SectionTitle, SentimentChip, SeverityMark } from '@/components/bits'
+import { duration, label, plural } from '@/lib/format'
+import { AccessProblem, Loading } from '@/components/layout'
+import { ResolveButton } from '@/pages/escalations'
+import { Badge } from '@/components/ui/badge'
+import { useApiQuery } from '@/lib/api'
+import type { CallDetail } from '@/lib/types'
+import { cn } from '@/lib/utils'
+
+function Facts({ rows }: { rows: [string, React.ReactNode][] }) {
+  return (
+    <dl className="grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2 text-sm">
+      {rows.map(([k, v]) => <Fragment key={k}><dt className="text-muted-foreground">{k}</dt><dd>{v}</dd></Fragment>)}
+    </dl>
+  )
+}
+
+export function CallPage() {
+  const { id = '' } = useParams()
+  const { data: call, error, isPending } = useApiQuery<CallDetail>(`/api/calls/${encodeURIComponent(id)}`)
+  if (isPending) return <Loading />
+  if (error) return <AccessProblem error={error} />
+  const fb = call.feedback
+  const agent = `${call.cv?.agent_name ?? 'Agent'} (agent)`
+
+  return (
+    <>
+      <Link to="/" className="text-sm text-brand hover:underline">← All calls</Link>
+      <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1">
+        <h1 className="font-heading text-3xl">{call.name}</h1>
+        <span className="text-sm text-muted-foreground">{call.product}</span>
+        <span className="text-sm text-muted-foreground">{call.created_at} · {call.channel} · {duration(call.duration_s)}</span>
+        {call.cv && (
+          <span className="text-sm text-muted-foreground">
+            Campaign: <Link className="text-brand hover:underline" to={`/campaigns/${call.cv.campaign_id}`}>{call.cv.name}</Link> v{call.cv.version}
+          </span>
+        )}
+        <span className="text-sm">Outcome: <strong>{call.outcome_label}</strong>{call.callback_time && ` · call back ${call.callback_time}`}</span>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-12">
+        <Panel className="lg:col-span-7" title="Transcript" sub="As spoken; system events in grey">
+          {call.turns.length ? (
+            <div className="space-y-2">
+              {call.turns.map((t, i) => (
+                // Customer speech is untrusted: it is only ever rendered as text, never as HTML.
+                <div key={i} className={cn('rounded-lg px-3 py-2 text-sm',
+                  t.speaker === 'agent' && 'mr-12 bg-muted',
+                  t.speaker === 'customer' && 'ml-12 border',
+                  t.speaker === 'system' && 'text-center text-xs text-muted-foreground')}>
+                  {t.speaker !== 'system' && (
+                    <span className="mb-0.5 block font-mono text-[11px] tracking-wide text-muted-foreground uppercase">
+                      {t.speaker === 'agent' ? agent : call.name}
+                    </span>
+                  )}
+                  {t.text}
+                </div>
+              ))}
+            </div>
+          ) : <Empty>Nothing was said on this call.</Empty>}
+        </Panel>
+
+        <Panel className="lg:col-span-5" title="Extracted feedback"
+          sub={fb ? <>{fb.model} · {fb.extracted_at}{fb.dropped_quotes > 0 && ` · ${plural(fb.dropped_quotes, 'unverifiable quote')} removed`}</>
+            : `Extraction ${call.extraction_status}`}>
+          {fb ? (
+            <>
+              <p className="mb-4 text-sm">{fb.summary}</p>
+              <Facts rows={[
+                ['Sentiment', <SentimentChip key="s" s={fb.overall_sentiment} />],
+                ['Rating', fb.overall_rating != null ? `${fb.overall_rating} / 10` : 'Not stated'],
+                ['Recommend', label(fb.would_recommend)],
+                ['Depth', label(fb.feedback_depth)],
+                ['Language', fb.languages.map((l) => label(l)).join(', ') || '-'],
+                ...(fb.follow_up_needed ? [['Follow up', <><strong>Needed</strong> · {fb.follow_up_reason}</>] as [string, React.ReactNode]] : []),
+              ]} />
+              {fb.topics.length > 0 && <>
+                <SectionTitle>Topics</SectionTitle>
+                <div className="space-y-3">
+                  {fb.topics.map((t, i) => (
+                    <div key={i} className="text-sm">
+                      <div className="flex items-center gap-2"><strong>{t.label}</strong><SentimentChip s={t.sentiment} /></div>
+                      <div>{t.summary}</div>
+                      {t.quote && <Quote>{t.quote}</Quote>}
+                    </div>
+                  ))}
+                </div>
+              </>}
+              {fb.issues.length > 0 && <>
+                <SectionTitle>Issues</SectionTitle>
+                <ul className="space-y-2 text-sm">
+                  {fb.issues.map((i, k) => (
+                    <li key={k} className="grid grid-cols-[6rem_1fr] gap-2"><SeverityMark level={i.severity} />
+                      <span>{i.description}{i.resolved ? <span className="text-muted-foreground"> (resolved)</span> : null}</span></li>
+                  ))}
+                </ul>
+              </>}
+              {fb.triggers_hit.length > 0 && <>
+                <SectionTitle>Escalation triggers matched</SectionTitle>
+                {fb.triggers_hit.map((h, k) => (
+                  <div key={k} className="mb-3 text-sm"><Badge variant="outline">{h.trigger}</Badge> {h.summary}<Quote>{h.quote}</Quote></div>
+                ))}
+              </>}
+              {fb.suggestions.length > 0 && <>
+                <SectionTitle>Suggestions</SectionTitle>
+                <ul className="list-disc space-y-1 pl-5 text-sm">{fb.suggestions.map((s, k) => <li key={k}>{s}</li>)}</ul>
+              </>}
+            </>
+          ) : <Empty>{call.extraction_error || 'No feedback extracted for this call.'}</Empty>}
+
+          {call.escalations.length > 0 && <>
+            <SectionTitle>Escalations</SectionTitle>
+            <div className="space-y-2 text-sm">
+              {call.escalations.map((e) => (
+                <div key={e.ticket} className="grid grid-cols-[6rem_5rem_1fr_auto] items-center gap-2">
+                  <span><strong>{e.ticket}</strong><div className="text-xs text-muted-foreground">{e.source === 'post_call' ? 'post-call' : 'live'}</div></span>
+                  <SeverityMark level={e.severity} />
+                  <span>{e.issue}</span>
+                  {e.status === 'open' ? <ResolveButton ticket={e.ticket} /> : <span className="text-muted-foreground">{label(e.status)}</span>}
+                </div>
+              ))}
+            </div>
+          </>}
+
+          {call.latency && <>
+            <SectionTitle>Response latency</SectionTitle>
+            <Facts rows={[['Median', `${call.latency.median} ms`], ['p90', `${call.latency.p90} ms`],
+              ['Slowest', `${call.latency.max} ms`], ['Replies', call.latency.n]]} />
+          </>}
+        </Panel>
+      </div>
+    </>
+  )
+}

@@ -25,6 +25,7 @@ from prompts import (CALL_CONNECTED, EMPTY_TURN_RESUME, IDLE_NUDGE, NO_RESPONSE_
 from services import check_env, make_llm, make_stt, make_tts  # noqa: E402
 from system_notes import SystemNoteFilter  # noqa: E402
 from goodbye import looks_like_goodbye  # noqa: E402
+from interruptions import StopWordsUserTurnStartStrategy  # noqa: E402
 
 from extraction.ingest import ingest_call  # noqa: E402  (ROOT is on sys.path via call.py)
 
@@ -49,7 +50,6 @@ from pipecat.runner.utils import create_transport  # noqa: E402
 from pipecat.services.llm_service import FunctionCallParams  # noqa: E402
 from pipecat.transports.base_transport import TransportParams  # noqa: E402
 from pipecat.turns.empty_user_turn import EmptyUserTurnConfig  # noqa: E402
-from pipecat.turns.user_start import MinWordsUserTurnStartStrategy  # noqa: E402
 from pipecat.turns.user_turn_strategies import UserTurnStrategies  # noqa: E402
 from pipecat.workers.runner import WorkerRunner  # noqa: E402
 
@@ -60,7 +60,7 @@ IDLE_SECS = 10          # silence before we check "are you still there?"
 GOODBYE_WAIT_SECS = 3   # after a goodbye spoken without end_call, silence this long hangs up (D35)
 SOFT_LIMIT_SECS = 240   # nudge the agent to wrap up
 HARD_LIMIT_SECS = 360   # end no matter what
-INTERRUPT_MIN_WORDS = 3 # words needed to cut the agent off; "yeah", "okay" or noise won't (D38)
+INTERRUPT_MIN_WORDS = 3 # non-backchannel words to cut the agent off; stop words need one (D38, D40)
 
 transport_params = {
     # RNNoise cleans steady background noise before VAD and STT hear it (D38).
@@ -104,10 +104,12 @@ class CallLog:
 def user_params() -> LLMUserAggregatorParams:
     """How the agent decides the customer has started and finished a turn (D38).
 
-    - Start: a turn starts on transcribed words, not on raw sound. While the agent is
-      talking it takes INTERRUPT_MIN_WORDS words to cut it off, so a backchannel ("yeah",
-      "accha") or a noise burst doesn't make it drop its point. When the agent is quiet,
-      one word is enough.
+    - Start: a turn starts on transcribed words, not on raw sound, read from partial
+      transcripts while the customer is still talking (D40). While the agent is talking,
+      a stop word ("ruko", "wait", "ek minute") cuts it off on its own; otherwise it takes
+      INTERRUPT_MIN_WORDS words that aren't backchannels, so "haan", "accha" or a noise
+      burst doesn't make it drop its point (agent/interruptions.py). When the agent is
+      quiet, one word is enough.
     - Stop: Smart Turn v3 (the default) still decides when they've finished.
     - A turn with no words at all (noise that slipped through) makes the agent carry on
       where it left off instead of asking them to repeat.
@@ -115,7 +117,7 @@ def user_params() -> LLMUserAggregatorParams:
     return LLMUserAggregatorParams(
         vad_analyzer=SileroVADAnalyzer(),
         user_turn_strategies=UserTurnStrategies(
-            start=[MinWordsUserTurnStartStrategy(min_words=INTERRUPT_MIN_WORDS)]),
+            start=[StopWordsUserTurnStartStrategy(min_words=INTERRUPT_MIN_WORDS)]),
         empty_user_turn=EmptyUserTurnConfig(interrupted_prompt=EMPTY_TURN_RESUME),
         user_idle_timeout=IDLE_SECS,
     )

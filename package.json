@@ -1,0 +1,11 @@
+{
+  "name": "charcha",
+  "private": true,
+  "packageManager": "pnpm@11.5.0",
+  "scripts": {
+    "dev:site": "pnpm --filter site dev",
+    "dev:app": "pnpm --filter dashboard dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck"
+  }
+}

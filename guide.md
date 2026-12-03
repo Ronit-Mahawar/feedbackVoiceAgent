@@ -156,7 +156,7 @@ uv run python -m extraction.ingest                  # retry anything pending/fai
 sqlite3 data/feedback.db "select call_id, overall_sentiment, summary from feedback"
 ```
 
-### Phase 4: dashboard (current)
+### Phase 4: dashboard
 
 **Goal:** let a product or support person see what customers are saying and what needs action, then drill into any call.
 
@@ -176,6 +176,34 @@ uv run python -m web                                      # real calls from data
 ```
 
 **Checked in the browser:** light and dark mode, hover tooltips, the call page, and phone width (no horizontal scroll).
+
+### Phase 5: frontend split (D39)
+
+**Goal:** a public site and a dashboard that can leave localhost, built the way Bolna, Vapi and Bland do it.
+
+```
+apps/site       Next.js landing page (static export)          http://localhost:3001
+apps/dashboard  React + Vite + shadcn/ui, Clerk login         http://localhost:5173
+web/            FastAPI: /api for the dashboard (+ old Jinja pages on :8050, localhost only)
+```
+
+**One-time Clerk setup (you do this; it needs your account):**
+1. Create an application at clerk.com (email sign-in is enough).
+2. **API keys:** copy the publishable key into `apps/dashboard/.env.local` as `VITE_CLERK_PUBLISHABLE_KEY=pk_test_...` (see `apps/dashboard/.env.example`).
+3. **JWKS URL:** in the same page, copy the JWKS URL (`https://<your-app>.clerk.accounts.dev/.well-known/jwks.json`) into `.env` as `CLERK_JWKS_URL`.
+4. **Sessions → Customize session token:** add `{"email": "{{user.primary_email_address}}"}`. Without it the API can't tell who you are.
+5. In `.env`: `ALLOWED_EMAILS=you@example.com` (comma-separated) and `DASHBOARD_ORIGINS=http://localhost:5173`.
+6. Optional: **Restrictions → Sign-up mode → Restricted**, so strangers can't even create an account.
+
+**How to run (three terminals):**
+```bash
+uv run python -m web          # API on 127.0.0.1:8050 (FEEDBACK_DB=data/demo.db for sample data)
+pnpm install                  # once
+pnpm dev:app                  # dashboard on http://localhost:5173
+pnpm dev:site                 # landing page on http://localhost:3001
+```
+
+**Files:** `web/auth.py`, `web/app.py` (the `/api` router), `tests/test_api_auth.py`, `apps/dashboard/src/` (`lib/api.ts`, `pages/`), `apps/site/app/` (`page.tsx`, `_components/`).
 
 ## 5. Bugs and difficulties (good interview material)
 
@@ -271,11 +299,23 @@ uv run python -m web                                      # real calls from data
 - **What changed:** topics, escalation triggers and the company and agent names now come from a campaign the business edits in the dashboard. Every save is a new version, and each call records the version it used. The safety base stays in code. After the call, extraction checks the transcript against the triggers and opens a ticket for any trigger the agent missed.
 - **Lesson:** when a design question keeps coming up as "should we handle case X?", check whether X is a product decision someone else owns. If it is, the right move is to make it configurable, with a fixed floor for the parts nobody should turn off.
 
-### Bug 14: the agent mixed up two customers (D38)
+### Bug 14: the agent mixed up two customers (D42)
 - **Symptom:** on three short calls on 2 Dec, the opener said "Hi, is this Priya? … your blender", and the next reply said "Hi Ronit… the lehenga". When the customer said the blender was "bahut hi bekaar", the agent asked about "fabric ya fitting".
 - **Cause:** to test as himself, Ronit had hardcoded his name and "lehenga" in `customer_facts()`. That only changed the agent's background facts. The opener, extraction and dashboard still read customer `c001` (Priya, blender) from the database, so the model was given two customers.
 - **Fix:** `customer_facts()` reads the customer record again, and a test customer `c005` (Ronit Mahawar, lehenga) was added to `data/customers.json` and the database. Run the bot with `CUSTOMER_ID=c005`.
 - **Lesson:** test data belongs in the same place as real data. A shortcut that overrides one consumer of a record leaves the others disagreeing, and an LLM shown both will blend them.
+
+### Bug 15: the agent kept talking over the customer (D40)
+- **Symptom:** in the demo the agent talked through whole sentences and ignored "ruko". One misheard complaint about this ("it stops very late") became a fake ticket for a late delivery.
+- **Cause:** interruptions were decided on transcribed words (D38), but Sarvam's legacy endpoint only sends a transcript after the customer stops. Every barge-in in the log came about 50 ms after the end of the sentence.
+- **Fix:** Sarvam's realtime endpoint, which sends partial transcripts as the customer speaks, plus stop words that interrupt on their own and backchannels that never count. On a probe, "ruko" stopped the agent 0.6 s in.
+- **Lesson:** check what a setting assumes about the provider. "Interim transcripts keep it fast" was true in general and false for this provider; the debug log said so on every line (`interim_transcription=False`).
+
+### Bug 16: the fix for barge-in chopped the start of every phrase (D41)
+- **Symptom:** after D40, "yes" came back as "Haan", "bahut bekar" as "Bekar", "fabric bahut bekar tha" as "Bahut bekaar tha", and one reply was invented and turned into a ticket.
+- **Cause:** in manual mode Sarvam ignores audio before `speech_start`, and our VAD only sends it about half a second after the customer starts talking. The D40 probe sent `speech_start` at the exact first sample, so it never saw the delay.
+- **Fix:** keep the last second of audio while no one is speaking and send it right after `speech_start`. This is the same idea as OpenAI's `prefix_padding_ms` and Pipecat's own segmented STT. Streaming everything all the time (what LiveKit and Vapi do with Deepgram) was tested and rejected: Sarvam's model invents words in silence.
+- **Lesson:** a test has to include the real system's timing. The probe was "ideal VAD"; the bug lived entirely in the 0.5 s it left out. Replaying the demo's own phrases through the real aggregator reproduced the call's errors exactly, and only then was the fix measured.
 
 ### Small catches while building
 - **Template name clash:** the overview passed a `sentiment` list *and* imported a `sentiment()` macro, so one would have hidden the other. Caught by reading the template before running it; renamed to `sentiment_parts`.

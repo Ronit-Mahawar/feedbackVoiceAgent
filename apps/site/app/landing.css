@@ -18,9 +18,9 @@
   --butter: #fbeec2;
   --accent: #e8823a;   /* marigold */
 
-  --serif: "Newsreader", Georgia, "Times New Roman", serif;
-  --sans: "Inter", system-ui, -apple-system, sans-serif;
-  --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --serif: var(--font-newsreader), "Newsreader", Georgia, "Times New Roman", serif;
+  --sans: var(--font-inter), "Inter", system-ui, -apple-system, sans-serif;
+  --mono: var(--font-jetbrains), "JetBrains Mono", ui-monospace, Menlo, monospace;
   --radius: 14px;
   --maxw: 1200px;
 }
