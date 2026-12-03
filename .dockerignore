@@ -1,0 +1,15 @@
+# Keep secrets, local data and frontends out of every image (D45).
+.env
+.env.*
+!.env.example
+.venv
+**/__pycache__
+calls
+data/*.db
+data/*.db-*
+spike
+evals/results
+node_modules
+apps
+.git
+.claude

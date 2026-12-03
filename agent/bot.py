@@ -10,6 +10,7 @@ Every call writes calls/<call_id>/:
 import asyncio
 import json
 import os
+import secrets
 import sys
 import time
 from datetime import datetime
@@ -62,10 +63,17 @@ SOFT_LIMIT_SECS = 240   # nudge the agent to wrap up
 HARD_LIMIT_SECS = 360   # end no matter what
 INTERRUPT_MIN_WORDS = 3 # non-backchannel words to cut the agent off; stop words need one (D38, D40)
 
+def _daily_params():
+    # Imported only when a Daily session starts (Pipecat Cloud's `createDailyRoom`, D45).
+    from pipecat.transports.daily.transport import DailyParams
+    return DailyParams(audio_in_enabled=True, audio_out_enabled=True, audio_in_filter=RNNoiseFilter())
+
+
 transport_params = {
     # RNNoise cleans steady background noise before VAD and STT hear it (D38).
     "webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_enabled=True,
                                       audio_in_filter=RNNoiseFilter()),
+    "daily": _daily_params,
 }
 
 
@@ -73,7 +81,9 @@ class CallLog:
     """Per-call artifacts on disk. Plain JSON on purpose: easy to inspect and diff."""
 
     def __init__(self):
-        self.call_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+        # The random suffix keeps two calls that start in the same second apart: on Pipecat
+        # Cloud they run in separate containers and share one database (D47).
+        self.call_id = f"{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
         self.dir = ROOT / "calls" / self.call_id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.started = time.time()
@@ -141,7 +151,9 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     # The context starts with a bracketed system note (Claude and Gemini want a user-role first
     # message); the scripted opener is then appended as the agent's first turn (D18).
     context = LLMContext(messages=[{"role": "user", "content": CALL_CONNECTED}], tools=tool_schemas(cv))
-    aggregators = LLMContextAggregatorPair(context, user_params=user_params())
+    turn_params = user_params()
+    turn_start = turn_params.user_turn_strategies.start[0]  # .close() makes the goodbye uninterruptible (D43)
+    aggregators = LLMContextAggregatorPair(context, user_params=turn_params)
     user_agg = aggregators.user()
     assistant_agg = aggregators.assistant()
 
@@ -164,6 +176,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         if params.function_name == "end_call":
             # Don't run the LLM again; speak the goodbye, then end once audio has flushed.
             await params.result_callback(result, properties=FunctionCallResultProperties(run_llm=False))
+            turn_start.close()  # the goodbye is always spoken in full, then the call ends (D43)
             await params.llm.push_frame(TTSSpeakFrame(state.goodbye))
             await params.llm.push_frame(EndWorkerFrame(reason=state.outcome))
         else:
@@ -177,6 +190,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
             return
         state.ended, state.outcome, state.goodbye = True, outcome, goodbye
         state.ended_by = outcome
+        turn_start.close()  # D43
         await worker.queue_frames([TTSSpeakFrame(goodbye), EndFrame()])
 
     # ---------- silence + call length ----------
@@ -263,7 +277,11 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
             goodbye_wait.cancel()
         if not log.dir.joinpath("transcript.json").exists():
             log.transcript(context, state, channel)
-            asyncio.create_task(_ingest(log.dir))
+            ingest_tasks.append(asyncio.create_task(_ingest(log.dir)))
+
+    # Post-call extraction must finish before run_bot returns: on Pipecat Cloud the session
+    # (and its container) can be torn down as soon as bot() returns (D45).
+    ingest_tasks: list[asyncio.Task] = []
 
     async def _ingest(call_dir: Path):
         # Off the event loop: extraction is a ~10 s blocking API call.
@@ -289,6 +307,8 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     runner = WorkerRunner(handle_sigint=handle_sigint)
     await runner.add_workers(worker)
     await runner.run()
+    if ingest_tasks:
+        await asyncio.gather(*ingest_tasks, return_exceptions=True)
 
 
 def pick_customer(runner_args: RunnerArguments) -> dict:

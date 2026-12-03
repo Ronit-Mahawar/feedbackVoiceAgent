@@ -148,6 +148,22 @@ def test_resolve_escalation(api, h):
     assert api.get("/api/overview", headers=h).json()["overview"]["open_escalations"] == 1
 
 
+def test_mark_ticket_invalid(api, h):
+    """D48: the dashboard can mark a ticket raised by mistake as invalid, with a reason."""
+    url = "/api/escalations/ESC-4217/invalid"
+    assert api.post(url, json={"note": "x"}).status_code == 401
+    assert api.post(url, json={"note": "   "}, headers=h).status_code == 400
+    assert api.post(url, json={"note": "x" * 301}, headers=h).status_code == 400
+    assert api.post("/api/escalations/ESC-404/invalid", json={"note": "x"}, headers=h).status_code == 404
+    r = api.post(url, json={"note": " STT misheard 'refund' "}, headers=h)
+    assert r.status_code == 200 and r.json()["note"] == "STT misheard 'refund'"
+    rows = {e["ticket"]: e for e in api.get("/api/escalations", headers=h).json()["escalations"]}
+    assert rows["ESC-4217"]["status"] == "invalid" and rows["ESC-4217"]["note"] == "STT misheard 'refund'"
+    again = api.post(url, json={"note": "y"}, headers=h)
+    assert again.status_code == 409 and code(again) == "not_open"
+    assert api.post("/api/escalations/ESC-4217/resolve", headers=h).json()["resolved"] is False
+
+
 def test_campaign_create_edit_and_move(api, h):
     bad = api.post("/api/campaigns", headers=h, json={"name": "", "company": "Acme"})
     assert bad.status_code == 400 and bad.json()["detail"]["problems"]

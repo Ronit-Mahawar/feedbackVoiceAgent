@@ -129,3 +129,42 @@ def test_bot_uses_the_stop_word_strategy():
     os.environ.update(_env)
     [s] = bot.user_params().user_turn_strategies.start
     assert isinstance(s, StopWordsUserTurnStartStrategy)
+
+
+def _starts_closing(frames) -> int:
+    """Like _starts, but the agent is saying goodbye (decision.md D43)."""
+    s = StopWordsUserTurnStartStrategy(min_words=3)
+    s.close()
+    started = 0
+
+    async def fake_start(*_a, **_k):
+        nonlocal started
+        started += 1
+
+    async def noop(*_a, **_k):
+        pass
+
+    s.report_user_turn_started = fake_start
+    s.trigger_reset_aggregation = noop
+
+    async def run():
+        for f in frames:
+            await s.process_frame(f)
+
+    asyncio.run(run())
+    return started
+
+
+@pytest.mark.parametrize("text", ["रुको", "wait", "ek minute", "lehenga bahut tight tha yaar"])
+def test_nothing_interrupts_the_goodbye(text):
+    assert _starts_closing([TALKING, partial(text), final(text)]) == 0
+
+
+def test_nothing_starts_a_turn_after_the_goodbye_either():
+    assert _starts_closing([TALKING, BotStoppedSpeakingFrame(), final("haan bye")]) == 0
+
+
+def test_bot_closes_turn_starts_on_every_hang_up_path():
+    src = (ROOT / "agent" / "bot.py").read_text()
+    # end_call (the LLM's goodbye) and hang_up (no response / time limit) both close it.
+    assert src.count("turn_start.close()") == 2

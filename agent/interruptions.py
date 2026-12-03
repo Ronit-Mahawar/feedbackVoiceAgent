@@ -66,9 +66,21 @@ def content_words(words: list[str]) -> list[str]:
 
 
 class StopWordsUserTurnStartStrategy(MinWordsUserTurnStartStrategy):
-    """MinWords, plus stop words that interrupt on their own and backchannels that never count."""
+    """MinWords, plus stop words that interrupt on their own and backchannels that never count.
+
+    Once `close()` is called (the agent is saying goodbye and the call is ending), nothing
+    the customer says starts a turn, so the goodbye is always spoken in full (D43).
+    """
+
+    closing = False
+
+    def close(self):
+        self.closing = True
 
     async def _handle_transcription(self, frame: TranscriptionFrame | InterimTranscriptionFrame):
+        if self.closing:
+            logger.debug(f"{self} goodbye in progress, not interrupting: {frame.text!r}")
+            return await self.trigger_reset_aggregation()
         if not self._bot_speaking:
             return await super()._handle_transcription(frame)  # agent quiet: one word is enough
         words = words_of(frame.text)

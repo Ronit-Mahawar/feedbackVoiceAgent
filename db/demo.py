@@ -190,34 +190,39 @@ CALLS = [
 ]
 
 
-def build(path: Path = DEMO_DB) -> Path:
+def build(path: Path = DEMO_DB, now: datetime | None = None) -> Path:
     if path.exists():
         path.unlink()
     for suffix in ("-wal", "-shm"):
         Path(str(path) + suffix).unlink(missing_ok=True)
-    now = datetime.now().replace(microsecond=0)
     with connect(path) as conn:
-        conn.execute("DELETE FROM customers")  # drop auto-seeded real customers; demo uses its own
-        seed_customers(conn, [{**c, "phone": f"+9199990000{i:02d}", "consented": True,
-                               "order_date": None, "delivered_date": None, "delivery_note": None,
-                               "past_tickets": [], "language_hint": None}
-                              for i, c in enumerate(CUSTOMERS, 1)])
-        for i, c in enumerate(CALLS):
-            created = now - timedelta(days=c["days"], hours=i)
-            call_id = created.strftime("%Y%m%d-%H%M%S") + "-demo"
-            upsert_call(conn, {"id": call_id, "customer_id": c["cust"], "channel": c["channel"],
-                               "duration_s": c["dur"], "outcome": c["outcome"],
-                               "callback_time": c.get("callback"),
-                               "turns": [{"speaker": s, "text": t} for s, t in c["turns"]]})
-            conn.execute("UPDATE calls SET created_at = ? WHERE id = ?",
-                         (created.strftime("%Y-%m-%d %H:%M:%S"), call_id))
-            save_escalations(conn, call_id, c.get("escalations", []))
-            if c["fb"]:
-                save_feedback(conn, call_id, c["fb"], model="demo", dropped_quotes=0)
-                set_extraction_status(conn, call_id, "done")
-            else:
-                set_extraction_status(conn, call_id, "skipped", "demo: no conversation")
+        fill(conn, now)
     return path
+
+
+def fill(conn, now: datetime | None = None) -> None:
+    """Write the demo customers, calls, feedback and tickets into an empty database (either kind)."""
+    now = now or datetime.now().replace(microsecond=0)
+    conn.execute("DELETE FROM customers")  # drop auto-seeded real customers; demo uses its own
+    seed_customers(conn, [{**c, "phone": f"+9199990000{i:02d}", "consented": True,
+                           "order_date": None, "delivered_date": None, "delivery_note": None,
+                           "past_tickets": [], "language_hint": None}
+                          for i, c in enumerate(CUSTOMERS, 1)])
+    for i, c in enumerate(CALLS):
+        created = now - timedelta(days=c["days"], hours=i)
+        call_id = created.strftime("%Y%m%d-%H%M%S") + "-demo"
+        upsert_call(conn, {"id": call_id, "customer_id": c["cust"], "channel": c["channel"],
+                           "duration_s": c["dur"], "outcome": c["outcome"],
+                           "callback_time": c.get("callback"),
+                           "turns": [{"speaker": s, "text": t} for s, t in c["turns"]]})
+        conn.execute("UPDATE calls SET created_at = ? WHERE id = ?",
+                     (created.strftime("%Y-%m-%d %H:%M:%S"), call_id))
+        save_escalations(conn, call_id, c.get("escalations", []))
+        if c["fb"]:
+            save_feedback(conn, call_id, c["fb"], model="demo", dropped_quotes=0)
+            set_extraction_status(conn, call_id, "done")
+        else:
+            set_extraction_status(conn, call_id, "skipped", "demo: no conversation")
 
 
 def check_quotes(path: Path = DEMO_DB) -> None:

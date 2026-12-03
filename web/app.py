@@ -25,6 +25,7 @@ import campaigns as cmp
 from db import database as db
 from db.database import ROOT, connect
 from web import queries as q
+from web import talk
 from web.auth import dashboard_origins, require_user
 
 HERE = Path(__file__).resolve().parent
@@ -53,12 +54,16 @@ templates.env.filters["duration"] = fmt_duration
 templates.env.filters["label"] = lambda s: (s or "-").replace("_", " ").capitalize()
 
 
-def latency_stats(call_id: str) -> dict | None:
-    """Voice calls log per-reply latency next to the transcript (agent/bot.py)."""
-    path = CALLS_DIR / call_id / "latency.jsonl"
-    if not path.exists():
-        return None
-    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+def latency_stats(call: dict) -> dict | None:
+    """Per-reply voice latency. Stored with the call since D47 (the bot's files don't outlive
+    a Pipecat Cloud session); calls ingested earlier still have it in calls/<id>/latency.jsonl."""
+    if call.get("latency"):
+        rows = json.loads(call["latency"])
+    else:
+        path = CALLS_DIR / call["id"] / "latency.jsonl"
+        if not path.exists():
+            return None
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     totals = sorted(r["total_ms"] for r in rows)
     if not totals:
         return None
@@ -127,7 +132,7 @@ def call_page(request: Request, call_id: str):
     if call is None:
         raise HTTPException(404, "Call not found")
     return templates.TemplateResponse(request, "call.html", {
-        "call": call, "cv": cv, "latency": latency_stats(call_id), "ov": {"is_demo": is_demo}})
+        "call": call, "cv": cv, "latency": latency_stats(call), "ov": {"is_demo": is_demo}})
 
 
 @app.get("/escalations", response_class=HTMLResponse)
@@ -267,6 +272,14 @@ class CustomerMove(BaseModel):
     customer_id: str
 
 
+class InvalidIn(BaseModel):
+    note: str
+
+
+class TalkIn(BaseModel):
+    customer_id: str
+
+
 def problems(e: cmp.CampaignError) -> HTTPException:
     return HTTPException(400, {"code": "invalid", "problems": e.problems})
 
@@ -307,7 +320,7 @@ def api_call(call_id: str):
             raise HTTPException(404, "Call not found")
         cv = (db.get_campaign_version(conn, call["campaign_id"], call["campaign_version"])
               if call.get("campaign_id") else None)
-    return {**call, "cv": cv, "latency": latency_stats(call_id)}
+    return {**call, "cv": cv, "latency": latency_stats(call)}
 
 
 @api.get("/escalations")
@@ -322,6 +335,24 @@ def api_resolve(ticket: str):
     with connect() as conn:
         changed = q.resolve_escalation(conn, ticket)
     return {"ticket": ticket, "resolved": changed}
+
+
+@api.post("/escalations/{ticket}/invalid")
+def api_mark_invalid(ticket: str, body: InvalidIn):
+    """A ticket raised by mistake, e.g. from a mistranscription (D43, D48). Kept, with the reason."""
+    note = body.note.strip()
+    if not note:
+        raise HTTPException(400, {"code": "invalid", "message": "Say why the ticket is invalid."})
+    if len(note) > 300:
+        raise HTTPException(400, {"code": "invalid", "message": "Keep the reason under 300 characters."})
+    with connect() as conn:
+        row = conn.execute("SELECT status FROM escalations WHERE ticket = ?", (ticket,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Ticket not found")
+        if row["status"] != "open":
+            raise HTTPException(409, {"code": "not_open", "message": f"{ticket} is already {row['status']}."})
+        db.mark_escalation_invalid(conn, ticket, note)
+    return {"ticket": ticket, "status": "invalid", "note": note}
 
 
 @api.get("/campaigns")
@@ -367,4 +398,28 @@ def api_move_customer(campaign_id: str, body: CustomerMove):
     return {"customer_id": body.customer_id, "campaign_id": campaign_id}
 
 
+
+
+# ---------- Talk: browser calls on Pipecat Cloud (D51) ----------
+
+@api.get("/talk")
+def api_talk():
+    with connect() as conn:
+        customers = talk.callable_customers(db.list_customers(conn))
+    return {"configured": talk.configured(), "customers": customers}
+
+
+@api.post("/talk/start")
+def api_talk_start(body: TalkIn):
+    with connect() as conn:
+        customer = db.get_customer(conn, body.customer_id)
+    if customer is None:
+        raise HTTPException(404, "Customer not found")
+    if not customer.get("consented"):
+        raise HTTPException(400, {"code": "not_consented",
+                                  "message": f"{customer['name']} hasn't agreed to be called."})
+    return talk.start_session(customer["id"])
+
+
+# Last, so every /api route above is registered (include_router copies the routes it has now).
 app.include_router(api)

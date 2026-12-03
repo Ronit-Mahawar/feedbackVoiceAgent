@@ -1,11 +1,14 @@
-"""Read-side queries for the dashboard. All aggregation is SQL (json_each over the
-JSON columns, decision.md D25); this module only shapes rows into plain dicts so the
-same data feeds both the HTML pages and the JSON API.
+"""Read-side queries for the dashboard. All aggregation is SQL (one row per element of
+the JSON columns, decision.md D25); this module only shapes rows into plain dicts so the
+same data feeds both the HTML pages and the JSON API. The JSON helpers write the SQL for
+SQLite or Postgres (D45).
 
 Every query takes an optional scope (D37): {"campaign": id, "version": n}. An empty scope
 means all calls. Topic ids come from each campaign version, so labels are looked up there.
 """
 import json
+
+from db.database import json_false, json_get, json_rows
 
 SENTIMENTS = ["positive", "mixed", "neutral", "negative"]
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
@@ -87,7 +90,7 @@ def overview(conn, scope: dict | None = None) -> dict:
 
 def outcomes(conn, scope: dict | None = None) -> list[dict]:
     w, a = _scope(scope)
-    rows = conn.execute(f"SELECT outcome, COUNT(*) n FROM calls c WHERE {w} GROUP BY 1 ORDER BY n DESC",
+    rows = conn.execute(f"SELECT outcome, COUNT(*) n FROM calls c WHERE {w} GROUP BY 1 ORDER BY n DESC, outcome",
                         a).fetchall()
     return [{"key": r["outcome"], "label": OUTCOME_LABELS.get(r["outcome"], r["outcome"] or "Unknown"),
              "n": r["n"]} for r in rows]
@@ -98,9 +101,9 @@ def topic_sentiment(conn, scope: dict | None = None) -> list[dict]:
     w, a = _scope(scope)
     labels = topic_labels(conn, scope)
     rows = conn.execute(f"""
-        SELECT json_extract(t.value, '$.topic') AS topic,
-               json_extract(t.value, '$.sentiment') AS sentiment, COUNT(*) AS n
-        FROM feedback f JOIN calls c ON c.id = f.call_id, json_each(f.topics) t
+        SELECT {json_get(conn, 't', 'topic')} AS topic,
+               {json_get(conn, 't', 'sentiment')} AS sentiment, COUNT(*) AS n
+        FROM feedback f JOIN calls c ON c.id = f.call_id, {json_rows(conn, 'f.topics', 't')}
         WHERE {w} GROUP BY 1, 2""", a).fetchall()
     by_topic: dict[str, dict] = {}
     for r in rows:
@@ -112,24 +115,25 @@ def topic_sentiment(conn, scope: dict | None = None) -> list[dict]:
     for d in out:
         d["total"] = d["positive"] + d["neutral"] + d["mixed"] + d["negative"]
         d["middle"] = d["neutral"] + d["mixed"]
-    return sorted(out, key=lambda d: -d["total"])
+    return sorted(out, key=lambda d: (-d["total"], d["topic"] or ""))
 
 
-# Issues carry the campaign topic since D37; older rows have a fixed category instead.
-_ISSUE_GROUP = "COALESCE(json_extract(i.value, '$.topic'), json_extract(i.value, '$.category'), 'other')"
+def _issue_group(conn) -> str:
+    """Issues carry the campaign topic since D37; older rows have a fixed category instead."""
+    return f"COALESCE({json_get(conn, 'i', 'topic')}, {json_get(conn, 'i', 'category')}, 'other')"
 
 
 def issue_categories(conn, scope: dict | None = None) -> list[dict]:
     w, a = _scope(scope)
     labels = topic_labels(conn, scope)
     rows = conn.execute(f"""
-        SELECT {_ISSUE_GROUP} AS category,
-               SUM(json_extract(i.value, '$.resolved') = 0) AS open,
-               SUM(json_extract(i.value, '$.severity') = 'high'
-                   AND json_extract(i.value, '$.resolved') = 0) AS high,
+        SELECT {_issue_group(conn)} AS category,
+               SUM(CASE WHEN {json_false(conn, 'i', 'resolved')} THEN 1 ELSE 0 END) AS open,
+               SUM(CASE WHEN {json_get(conn, 'i', 'severity')} = 'high'
+                         AND {json_false(conn, 'i', 'resolved')} THEN 1 ELSE 0 END) AS high,
                COUNT(*) AS total
-        FROM feedback f JOIN calls c ON c.id = f.call_id, json_each(f.issues) i
-        WHERE {w} GROUP BY 1 ORDER BY open DESC, total DESC""", a).fetchall()
+        FROM feedback f JOIN calls c ON c.id = f.call_id, {json_rows(conn, 'f.issues', 'i')}
+        WHERE {w} GROUP BY 1 ORDER BY open DESC, total DESC, category""", a).fetchall()
     return [dict(r, label=labels.get(r["category"], r["category"].replace("_", " ").capitalize()))
             for r in rows]
 
@@ -139,15 +143,15 @@ def open_issues(conn, limit: int = 10, scope: dict | None = None) -> list[dict]:
     labels = topic_labels(conn, scope)
     rows = conn.execute(f"""
         SELECT c.id AS call_id, cu.name, cu.product, c.created_at,
-               json_extract(i.value, '$.description') AS description,
-               {_ISSUE_GROUP} AS category,
-               json_extract(i.value, '$.severity') AS severity
+               {json_get(conn, 'i', 'description')} AS description,
+               {_issue_group(conn)} AS category,
+               {json_get(conn, 'i', 'severity')} AS severity
         FROM feedback f JOIN calls c ON c.id = f.call_id JOIN customers cu ON cu.id = c.customer_id,
-             json_each(f.issues) i
-        WHERE {w} AND json_extract(i.value, '$.resolved') = 0""", a).fetchall()
+             {json_rows(conn, 'f.issues', 'i')}
+        WHERE {w} AND {json_false(conn, 'i', 'resolved')}""", a).fetchall()
     issues = sorted((dict(r, category_label=labels.get(r["category"], r["category"].replace("_", " ").capitalize()))
                      for r in rows),
-                    key=lambda r: (SEVERITY_ORDER.get(r["severity"], 3), r["created_at"]))
+                    key=lambda r: (SEVERITY_ORDER.get(r["severity"], 3), r["created_at"], r["description"] or ""))
     return issues[:limit]
 
 

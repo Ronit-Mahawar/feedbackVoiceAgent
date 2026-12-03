@@ -71,6 +71,7 @@ export interface Escalation {
   trigger: string | null
   issue: string
   status: string
+  note: string | null
   created_at: string
   name: string
   phone: string
@@ -117,7 +118,7 @@ export interface CallDetail extends CallRow {
     triggers_hit: { trigger: string; summary: string; quote: string }[]
     suggestions: string[]
   }
-  escalations: { ticket: string; source: string; severity: string; issue: string; status: string }[]
+  escalations: { ticket: string; source: string; severity: string; issue: string; status: string; note: string | null }[]
 }
 
 export interface CampaignListItem {

@@ -205,6 +205,60 @@ pnpm dev:site                 # landing page on http://localhost:3001
 
 **Files:** `web/auth.py`, `web/app.py` (the `/api` router), `tests/test_api_auth.py`, `apps/dashboard/src/` (`lib/api.ts`, `pages/`), `apps/site/app/` (`page.tsx`, `_components/`).
 
+### Phase 6: evals and deployment (D44-D51)
+
+**Persona evals** (text, Gemini plays the customer and judges):
+```bash
+uv run python evals/personas.py                    # 10 personas, once each
+uv run python evals/personas.py --only safety_iron busy_callback --runs 3
+```
+Each line shows `x/y checks`, the outcome and tickets, then every failed check with its reason. Full transcripts go to `evals/results/personas.jsonl`.
+
+**Deploying** (needs your accounts; nothing is live yet). In this order, because each step needs the URL the previous one printed:
+1. **Postgres:** create a database (Neon or Supabase, in or near Mumbai) and copy its URL. The bot and the API both use it as `DATABASE_URL`. Tables and the sample customers are created on first connect. To bring your existing calls along (D49):
+   ```bash
+   uv run python -m db.copy_to_postgres --to 'postgresql://...' --dry-run   # counts only
+   uv run python -m db.copy_to_postgres --to 'postgresql://...'             # copy (safe to re-run)
+   ```
+2. **Bot on Pipecat Cloud:**
+   ```bash
+   docker build --platform linux/arm64 -t <you>/feedback-agent:0.1 .
+   docker push <you>/feedback-agent:0.1
+   # put the production keys (SARVAM_API_KEY, GEMINI_API_KEY, LLM_PROVIDER, STT_PROVIDER,
+   # TTS_PROVIDER, DATABASE_URL...) in .env.production, never in the image
+   pipecat cloud secrets set feedback-agent-secrets --file .env.production
+   pipecat cloud deploy        # reads pcc-deploy.toml; set `image` there first
+   ```
+   A session takes `{"customer_id": "c005"}` as its body. In the Pipecat Cloud dashboard, create a **public API key** (`pk_...`) for step 3.
+3. **API on Google Cloud Run (D46):** install the Google Cloud CLI, run `gcloud auth login`, then:
+   ```bash
+   GCP_PROJECT=<project-id> DATABASE_URL='postgresql://...' \
+   CLERK_JWKS_URL=https://<app>.clerk.accounts.dev/.well-known/jwks.json \
+   ALLOWED_EMAILS=you@example.com DASHBOARD_ORIGINS=http://localhost:5173 \
+   PIPECAT_PUBLIC_KEY=pk_... \
+   ./deploy/cloudrun.sh
+   ```
+   It prints the API URL. The API serves only `/api` and `/healthz`; the database URL and the Pipecat key are kept in Secret Manager. `DASHBOARD_ORIGINS` is temporary until step 4 gives the dashboard's address.
+4. **Site and dashboard on Firebase Hosting (D50):** `npx firebase-tools@15.36.0 login` once, then:
+   ```bash
+   GCP_PROJECT=<project-id> VITE_API_URL=<URL from step 3> VITE_CLERK_PUBLISHABLE_KEY=pk_test_... \
+   ./deploy/firebase.sh
+   ```
+   It prints `https://<project>-site.web.app` and `https://<project>-dash.web.app`.
+5. **Let the dashboard call the API:** re-run step 3 with `DASHBOARD_ORIGINS=https://<project>-dash.web.app` (comma-separate to keep `http://localhost:5173`). The Pipecat key can be left out; once stored it stays.
+
+Then sign in to the dashboard and open **Talk** to call the agent from the browser (D51). The site's "try it" button goes there too.
+
+**Retrying failed extractions from cloud calls (D47):** the bot's files are gone after a Pipecat Cloud session, so retries read the call from the database:
+```bash
+DATABASE_URL='postgresql://...' uv run python -m extraction.ingest    # retries every pending/failed call
+```
+
+**Testing the Postgres path locally:**
+```bash
+TEST_DATABASE_URL=postgresql://user@127.0.0.1:5432/throwaway uv run pytest tests/test_postgres_d45.py   # wipes that database
+```
+
 ## 5. Bugs and difficulties (good interview material)
 
 ### Bug 1: WER said a perfect transcript was 75% wrong
@@ -316,6 +370,12 @@ pnpm dev:site                 # landing page on http://localhost:3001
 - **Cause:** in manual mode Sarvam ignores audio before `speech_start`, and our VAD only sends it about half a second after the customer starts talking. The D40 probe sent `speech_start` at the exact first sample, so it never saw the delay.
 - **Fix:** keep the last second of audio while no one is speaking and send it right after `speech_start`. This is the same idea as OpenAI's `prefix_padding_ms` and Pipecat's own segmented STT. Streaming everything all the time (what LiveKit and Vapi do with Deepgram) was tested and rejected: Sarvam's model invents words in silence.
 - **Lesson:** a test has to include the real system's timing. The probe was "ideal VAD"; the bug lived entirely in the 0.5 s it left out. Replaying the demo's own phrases through the real aggregator reproduced the call's errors exactly, and only then was the fix measured.
+
+### Bug 17: the goodbye was cut off, and the call still hung up (D43)
+- **Symptom:** a sound while the agent said goodbye stopped it mid-sentence, and then the line went dead with no goodbye.
+- **Cause:** `end_call` queues two things, the goodbye and the end of the call. An interruption clears queued speech but not the end-of-call frame.
+- **Fix:** once the agent decides to end the call, nothing the customer says starts a turn, so the goodbye always finishes. Tickets raised from the STT errors are marked `invalid` instead of being deleted, so the mistake stays visible.
+- **Lesson:** when two frames must happen together, check what an interruption removes. It removed one and kept the other.
 
 ### Small catches while building
 - **Template name clash:** the overview passed a `sentiment` list *and* imported a `sentiment()` macro, so one would have hidden the other. Caught by reading the template before running it; renamed to `sentiment_parts`.

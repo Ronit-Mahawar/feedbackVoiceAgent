@@ -24,6 +24,7 @@ const links = [
   { to: '/', label: 'Overview', end: true },
   { to: '/escalations', label: 'Escalations' },
   { to: '/campaigns', label: 'Campaigns' },
+  { to: '/talk', label: 'Talk' },
 ]
 
 /** Signed in with Clerk; now check the API lets this email in, then show the app. */

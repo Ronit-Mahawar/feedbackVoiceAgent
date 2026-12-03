@@ -1,0 +1,7 @@
+# Cloud Build: builds Dockerfile.api (not the bot's Dockerfile) and pushes it (D46).
+# Used by deploy/cloudrun.sh; _IMAGE is passed in.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    env: ["DOCKER_BUILDKIT=1"]   # Dockerfile.api uses RUN --mount
+    args: ["build", "-f", "Dockerfile.api", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]

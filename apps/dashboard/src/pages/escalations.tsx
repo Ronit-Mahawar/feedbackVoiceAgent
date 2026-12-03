@@ -1,27 +1,12 @@
 import { Link } from 'react-router'
-import { toast } from 'sonner'
 import { Empty, Panel, SeverityMark } from '@/components/bits'
-import { label } from '@/lib/format'
 import { AccessProblem, Loading } from '@/components/layout'
 import { ScopeFilter, useScopeQuery } from '@/components/scope-filter'
 import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
+import { TicketStatus } from '@/components/ticket-status'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { useApiMutation, useApiQuery } from '@/lib/api'
+import { useApiQuery } from '@/lib/api'
 import type { Escalation, Scope } from '@/lib/types'
-
-export function ResolveButton({ ticket }: { ticket: string }) {
-  const resolve = useApiMutation<string, { resolved: boolean }>('POST', (t) => `/api/escalations/${encodeURIComponent(t)}/resolve`)
-  return (
-    <Button size="sm" variant="outline" disabled={resolve.isPending}
-      onClick={() => resolve.mutate(ticket, {
-        onSuccess: () => toast.success(`${ticket} resolved`),
-        onError: (e) => toast.error(e.message),
-      })}>
-      Resolve
-    </Button>
-  )
-}
 
 export function EscalationsPage() {
   const qs = useScopeQuery(false)
@@ -50,7 +35,7 @@ export function EscalationsPage() {
               <TableCell>{e.name}<div className="text-xs text-muted-foreground">{e.product}</div></TableCell>
               <TableCell className="text-muted-foreground">{e.phone}</TableCell>
               <TableCell>{e.created_at.slice(0, 16)}</TableCell>
-              <TableCell>{e.status === 'open' ? <ResolveButton ticket={e.ticket} /> : <span className="text-muted-foreground">{label(e.status)}</span>}</TableCell>
+              <TableCell><TicketStatus t={e} /></TableCell>
             </TableRow>
           ))}</TableBody>
         </Table>

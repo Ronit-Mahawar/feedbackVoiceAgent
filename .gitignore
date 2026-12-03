@@ -14,3 +14,7 @@ apps/site/out/
 .env.local
 *.tsbuildinfo
 next-env.d.ts
+
+# Firebase CLI (deploy/firebase.sh)
+.firebase/
+firebase-debug.log

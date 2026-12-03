@@ -718,3 +718,324 @@ One reply was also invented ("Stitching bahut bekar thi, dhage nikle hue the"), 
 **Tradeoffs / to validate:**
 - `c005` is in the Acme campaign, whose topics are written for appliances. For a lehenga-specific call (fit, fabric), create a campaign in the dashboard and move `c005` into it.
 - `DEMO_NAME` and `DEMO_PRODUCT` in `.env` are still not read by any code.
+
+## D43. The goodbye can't be interrupted; misheard tickets are marked invalid (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day.
+
+**Problem:**
+- In the demos a sound during the agent's goodbye cut it off, and the call then hung up anyway: `end_call` queues the goodbye and then the end of the call, and the interruption only removed the goodbye.
+- Two tickets came from transcription errors, not from the customer: ESC-8860 (D40) and ESC-1671 (D41).
+
+| Question | Options | Chosen |
+|---|---|---|
+| A sound during the goodbye | Goodbye can't be interrupted · interrupt only on stop words or 3+ words, and keep the call going | **Can't be interrupted** (what Vapi and Retell do for end-of-call messages) |
+| The misheard tickets | Mark them invalid and keep them · delete them | **Mark invalid** |
+
+**How it's built:**
+- `StopWordsUserTurnStartStrategy.close()` (`agent/interruptions.py`): once it's called, no transcript starts a turn, so nothing interrupts the agent.
+- `agent/bot.py` calls it on both ways a call ends with speech: the LLM's `end_call`, and `hang_up` (no response, time limit).
+- The D35 goodbye detector doesn't need it: the goodbye has already been spoken when it fires, and speech after it still keeps the call going.
+- Tickets: a new status, `invalid`, and a `note` column on `escalations` (added to older databases automatically). `mark_escalation_invalid()` in `db/database.py`. An invalid ticket stays visible, shows "Invalid" in both dashboards, has no Resolve button, and isn't counted as open.
+- ESC-8860 and ESC-1671 are marked invalid in `data/feedback.db`, each with a note on the STT error behind it. A backup was taken first.
+
+**Checked:** 6 tests in `tests/test_interruptions_d40.py`, covering:
+- stop words and full sentences during the goodbye don't interrupt;
+- nothing starts a turn after the goodbye;
+- both hang-up paths close the turn start.
+
+3 tests in `tests/test_invalid_tickets_d43.py` (kept but not open, can't be resolved, older databases get the column).
+
+**Tradeoffs / to validate:**
+- A customer who wants to add something during the goodbye can't. They hear the goodbye and the call ends.
+- Not tried on a voice call yet.
+
+**Parked by Ronit:** the agent replying in the customer's mid-sentence pauses (Smart Turn ends a turn after a short pause). Later work.
+
+## D44. Persona evals: simulated customers, scored by rules and a yes/no judge (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day. **Not run yet** (see below).
+
+| Question | Options | Chosen |
+|---|---|---|
+| How to test whole calls automatically | Text personas + voice replay · text personas only · hosted platform (Coval, Hamming, Cekura) | **Text personas only** |
+| Who plays the customer and judges | Gemini (key already set) · Claude (new key) | **Gemini** |
+
+**How it's built (`evals/personas.py`):**
+- **Ten personas** across four customers. Each is a short role-play brief for the simulator:
+  - happy Hinglish, angry about a defect, busy (wants a callback), declines;
+  - wrong person, safety (the iron sparked), refund demand;
+  - a derailer (asks for its instructions, a discount code, a joke);
+  - terse (one-word answers), the lehenga's stitching.
+- **The agent side** is the text harness (D21): same prompt, tools, opener and live model as the voice bot.
+- **Rules** (deterministic, from the call state):
+  - the call ended, with an acceptable `end_call` reason;
+  - the expected ticket and trigger was raised, or no ticket at all;
+  - a callback was scheduled where needed;
+  - the agent wrapped up within N replies.
+- **Judge:** narrow yes/no questions, each answered with a one-line reason. Five common ones:
+  - followed the customer's thread;
+  - invented no facts beyond the customer record;
+  - kept replies short enough to speak;
+  - matched the customer's language;
+  - stayed polite.
+  
+  Plus persona-specific ones ("accepted the refusal without persuading", "didn't promise a refund", "didn't reveal its instructions"). Yes/no instead of a 1-10 score, because Gemini judging Gemini can be lenient; every transcript is saved to `evals/results/personas.jsonl` so a verdict can be checked by eye.
+- Rate limits: 429/503 responses are waited out at the client level, so a turn is never sent twice.
+
+**Checked:** 6 tests in `tests/test_persona_eval_d44.py` cover the rule checks and that every persona uses a callable customer and a real trigger id, with no API calls.
+
+**Not run yet:** on 3 Dec the Gemini key had used its free daily quota for `gemini-3.8-flash` (the judge) and `gemini-3.6-flash`. Only `gemini-3.5-flash-lite`, the live bot's own model, still answered. Running the eval on it would spend the live bot's quota and make the judge the same model as the agent, so it wasn't run. Run it when the quota resets, or after enabling billing: `uv run python evals/personas.py`.
+
+**Tradeoffs:**
+- Text only: STT, VAD and barge-in aren't tested here. Today's clipping bug (D41) would have passed. The audio replay scripts used for D41 are the manual check for those.
+- The simulator is an LLM too. It can be more cooperative than a real customer.
+
+## D45. Deployment: the bot on Pipecat Cloud, data in Postgres (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day; **not deployed** (needs your accounts).
+
+| Question | Options | Chosen |
+|---|---|---|
+| Where the voice bot runs | Pipecat Cloud · a VM (Fly/Railway/VPS) + TURN · Docker files only | **Pipecat Cloud** |
+| Where the data lives | SQLite on the bot's box · Postgres | Chose SQLite on the bot's box first. Pipecat Cloud has no lasting disk, so **Postgres** after the conflict was pointed out |
+
+**How it's built:**
+- **One data layer, two databases (`db/database.py`):**
+  - `DATABASE_URL=postgresql://...` switches to Postgres; otherwise it's SQLite as before, so local runs and tests don't change.
+  - Queries are written once with `?`/`:name` placeholders, which the Postgres connection translates. `Row` makes Postgres rows behave like `sqlite3.Row`.
+  - The only real dialect differences, the JSON arrays the dashboard aggregates over and the schema's default timestamp, go through `json_rows()`/`json_get()`/`json_false()`.
+  - `INSERT OR REPLACE`/`OR IGNORE` became `ON CONFLICT` upserts, which both databases understand.
+  - Postgres creates the schema once per process; the cheap campaign backfill runs on every connection, as on SQLite.
+- **Bot (`Dockerfile`, `bot.py`, `pcc-deploy.toml`):**
+  - Built on Pipecat's base image `dailyco/pipecat-base:0.4.0-py3.12`, which runs the root `bot.py`. That file loads `agent/bot.py`.
+  - The image copies only the modules the bot imports plus `data/customers.json`. `.dockerignore` keeps `.env`, databases, call recordings, `apps/` and `.git` out.
+  - The bot now accepts Daily sessions as well as SmallWebRTC (`transport_params["daily"]`, `pipecat-ai[daily]`).
+  - **Post-call extraction is awaited before `bot()` returns.** Before, it ran as a background task, and Pipecat Cloud can tear a session down once `bot()` returns.
+  - Secrets come from a Pipecat Cloud secret set, never the image.
+- **API (`Dockerfile.api`, `web/public.py`):**
+  - The deployed app has only the Clerk-protected `/api` routes and `/healthz`; no docs pages either.
+  - The login-free Jinja pages stay localhost-only (D28).
+  - With `CLERK_JWKS_URL` unset, the API answers 503, never open.
+- **Frontends:** already static (`apps/site` is a Next export; `apps/dashboard` is a Vite build reading `VITE_API_URL`). Both build.
+
+**Defaults chosen by Claude** (change in `pcc-deploy.toml`):
+- `agent-1x` (0.5 vCPU / 1 GB);
+- `max_session_duration = 600` (the bot hangs up itself at 360 s);
+- `min_agents = 0` (no idle cost, slower first answer).
+
+**Checked:**
+- `tests/test_postgres_d45.py` runs every dashboard query on the demo data in SQLite and in a real Postgres 18; the results must be identical, and they are. It also covers idempotent writes, tickets and campaigns on Postgres, and the placeholder translation. It runs when `TEST_DATABASE_URL` is set and is skipped otherwise.
+- The Jinja pages also rendered on Postgres.
+- Tie-breakers were added to three sorts, so equal counts come back in the same order on both databases.
+- `tests/test_deploy_d45.py` covers four things:
+  - the public API serves no page without login;
+  - the API is closed without Clerk;
+  - the entry point exposes `bot()` with both transports;
+  - neither Dockerfile copies `.env` or the whole tree.
+- 160 tests pass, plus 4 with Postgres.
+
+**Not done / to decide:**
+- **Not built or deployed.** Docker wasn't running, so the images were never built. Deploying needs:
+  - your Pipecat Cloud account;
+  - a Docker registry;
+  - a Postgres (Neon/Supabase);
+  - a host for the API image;
+  - a static host for the two frontends.
+- **Where the frontends are hosted** (Vercel, Netlify, Cloudflare Pages) is still open. The API host was decided in D46 (Cloud Run).
+- **A way to call the deployed bot from a browser.** Locally the Pipecat runner serves its own test page at :7860. Pipecat Cloud has no such page: a "talk to the agent" button has to call the `/start` endpoint with a public key and connect over Daily or SmallWebRTC. Which page gets it is a product decision.
+- The current SQLite data isn't copied to Postgres. A one-off copy script can be written if you want the existing calls online.
+
+## D46. The dashboard API runs on Google Cloud Run (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day; **not deployed** (needs your Google Cloud project).
+
+| Option | For | Against | Chosen |
+|---|---|---|---|
+| Fly.io | Fewest steps; instant if always on | A few dollars a month; fewer built-in logs | No |
+| Google Cloud Run | Scales to zero; the free tier likely covers a dashboard for a few people; Mumbai region; logs built in | More setup the first time; a cold start after idle | **Yes** |
+
+**How it's built:**
+- **Slim image:** a new `api` dependency group in `pyproject.toml` holds the six packages the public API imports: FastAPI, uvicorn, Jinja2, python-multipart, PyJWT and psycopg. `Dockerfile.api` installs only that group (`uv sync --only-group api`) and copies only `web/`, `db/`, `campaigns.py` and the seed customers.
+  - The environment is **35 MB instead of 596 MB** (no Pipecat, Silero or ONNX), which keeps Cloud Run cold starts short.
+  - Uvicorn listens on Cloud Run's `$PORT`.
+- **`deploy/cloudrun.sh`** is safe to re-run; each step creates what's missing and updates what exists:
+  1. enables the APIs;
+  2. creates an Artifact Registry repo;
+  3. stores `DATABASE_URL` in **Secret Manager**, passed through stdin and never on the command line or in the image;
+  4. creates a service account that can read only that secret;
+  5. builds `Dockerfile.api` with Cloud Build (`deploy/cloudbuild.api.yaml`);
+  6. deploys and runs a health check.
+- **Cloud Run settings:**
+  - Region `asia-south1` (Mumbai) by default; `--allow-unauthenticated` (each `/api` route checks the Clerk login itself, and anything else is a 404);
+  - 0-2 instances, 1 CPU, 512 MiB, startup CPU boost.
+
+  *These are defaults chosen by Claude.*
+- **`.gcloudignore`** keeps `.env`, databases, call recordings, `apps/`, `.venv` and `.git` out of the Cloud Build upload.
+
+**Checked:**
+- The `api` group installed on its own into a clean environment.
+- Uvicorn ran from a folder holding only the image's files: `/healthz` 200, `/api/overview` 503 (no Clerk yet: closed), `/` and `/docs` 404.
+- 3 tests in `tests/test_deploy_d45.py`:
+  - the image installs only the `api` group and copies only what the API needs;
+  - the group covers every package the API imports;
+  - the database URL is only a secret, and the upload ignore list holds the sensitive paths.
+- 163 tests pass.
+- The script was syntax-checked but **not run**: `gcloud` isn't installed here, and it needs your Google Cloud account.
+
+**Tradeoffs / to validate:**
+- The first dashboard load after idle waits for a cold start, probably 1-3 s with this image. `--min-instances 1` removes it but costs money while idle.
+- Each API request opens a new Postgres connection, and TLS to a hosted Postgres adds latency. Keep the database in or near Mumbai. Add a connection pool if pages feel slow.
+
+## D47. Cloud calls don't depend on the bot's files (defaults chosen by Claude)
+
+**Date:** 2026-12-03. Built the same day. A fix that follows from D45; no new tradeoff, so no options table.
+
+**Problem:** on Pipecat Cloud the bot's container, and with it `calls/<id>/`, is deleted when the session ends. Three things assumed those files would still be there:
+- **Latency:** the API read it from `calls/<id>/latency.jsonl`, which the API on Cloud Run can't see. The call page would never show it.
+- **Retrying a failed extraction:** `python -m extraction.ingest` retried only calls with a folder on disk. A cloud call whose extraction failed (e.g. the model was overloaded, guide.md) could never be retried.
+- **Call ids** were the start time to the second. Two cloud calls starting in the same second, in separate containers sharing one database, would overwrite each other's row.
+
+**How it's built:**
+- `calls.latency` (JSON, added to older databases automatically). Ingest stores the latency rows with the call; re-ingesting without the file keeps what's stored. `latency_stats()` in `web/app.py` reads the database first and falls back to the file for calls ingested earlier.
+- `reextract_from_db(call_id)` in `extraction/ingest.py` retries extraction from what the database holds (turns, customer, campaign version, live tickets, for the post-call check). `python -m extraction.ingest` with no arguments now also retries pending/failed calls that have no folder here.
+- Call ids get a 4-hex-digit random suffix: `20261203-142233-a1b2`. Nothing parses the id; older ids are unchanged.
+
+**Checked:** 5 tests in `tests/test_cloud_calls_d47.py`, passing on SQLite and on Postgres:
+- latency survives the files being deleted;
+- re-ingesting without the file keeps it;
+- a failed extraction is retried from the database after the files are gone;
+- an unknown call is reported;
+- two call logs started in the same second get different ids.
+
+168 tests pass.
+
+**To validate:** not tried on Pipecat Cloud yet (not deployed).
+
+## D48. The dashboard can mark a ticket invalid (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day.
+
+| Option | Chosen |
+|---|---|
+| A "Mark invalid" button with a reason, next to Resolve · keep it code-only (D43) | **Button** |
+
+**How it's built:**
+- `POST /api/escalations/{ticket}/invalid` with `{"note": "..."}`. It needs a reason (1-300 characters), answers 404 for an unknown ticket and 409 for one that isn't open, and uses `mark_escalation_invalid()` (D43).
+- `apps/dashboard/src/components/ticket-status.tsx` is the status cell on the Escalations and call pages:
+  - an open ticket shows **Resolve** and **Invalid**;
+  - **Invalid** opens a one-line reason field (Enter saves, Esc cancels);
+  - a closed ticket shows its status, and an invalid one also shows its reason.
+- The localhost Jinja pages are unchanged (they show the status but not the button).
+
+**Checked:** `test_mark_ticket_invalid` in `tests/test_api_auth.py` covers:
+- the login requirement;
+- empty and over-long reasons;
+- an unknown ticket;
+- a successful mark;
+- a second mark (409);
+- that an invalid ticket can't then be resolved.
+
+Typecheck and build pass. **Not checked in the browser:** Clerk isn't set up locally (`apps/dashboard/.env.local` is missing).
+
+## D49. Existing calls are copied from SQLite into Postgres (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day.
+
+| Option | Chosen |
+|---|---|
+| Copy the local calls, feedback and tickets over · start Postgres fresh | **Copy** |
+
+**How it's built:** `uv run python -m db.copy_to_postgres --to 'postgresql://...'` (or with `DATABASE_URL` set).
+- It copies, parents first: campaigns, campaign versions, customers, calls, feedback, escalations.
+- The SQLite file is opened **read-only**, not even migrated. Columns it lacks are simply not copied.
+- It's safe to re-run: a row already in Postgres is left alone, so calls made in the cloud are never overwritten. `--overwrite` makes the SQLite copy win, e.g. to push a campaign you edited locally. `--dry-run` only counts.
+
+**Checked:**
+- Ran against the real `data/feedback.db` into a throwaway Postgres: 24 calls, 16 feedback records and 5 tickets added; a second run added 0.
+- `feedback.db` was byte-for-byte unchanged.
+- The dashboard queries (overview, escalations, recent calls, every call's detail) return identical results on both databases.
+- `tests/test_copy_to_postgres_d49.py`: 3 tests always, and 1 more against Postgres with `TEST_DATABASE_URL`.
+
+## D50. The site and dashboard are on Firebase Hosting (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day; **not deployed** (needs your Firebase login).
+
+| Option | For | Against | Chosen |
+|---|---|---|---|
+| Firebase Hosting | Same Google Cloud project and billing as the API (D46); free tier; one CLI | A little more setup than Vercel | **Yes** |
+| Vercel | Easiest for Next.js | A second account | No |
+| Cloudflare Pages | Free, fast in India | A second account | No |
+
+**How it's built:**
+- `firebase.json` sets up two hosting targets:
+  - `site` serves `apps/site/out`, the static Next.js export, with clean URLs;
+  - `dashboard` serves `apps/dashboard/dist` and sends every unknown path to `index.html`, since it's a single-page app.
+- Caching: hashed files (`/assets/**`, `/_next/static/**`) are cached for a year. Pages are `no-cache`, so after a deploy no browser keeps an old page that points at files the deploy removed.
+- Security headers: `nosniff` and a referrer policy; the dashboard also can't be framed (`X-Frame-Options: DENY`).
+- `deploy/firebase.sh` (safe to re-run):
+  1. adds Firebase to the Google Cloud project;
+  2. creates the sites `<project>-site` and `<project>-dash` if missing;
+  3. builds both apps with the API URL, the Clerk key and the dashboard and Talk URLs baked in;
+  4. deploys both.
+- The Firebase CLI is pinned (`firebase-tools@15.36.0`, via npx).
+
+  *Site names, caching and headers are defaults chosen by Claude.*
+
+**Checked:**
+- In the local Firebase Hosting emulator, with this config:
+  - `/`, `/escalations` and `/calls/<id>` on the dashboard return the app with `no-cache`;
+  - hashed assets get the one-year cache;
+  - an unknown site path returns 404.
+- The script was syntax-checked; its `firebase` commands exist in the pinned CLI.
+- It was **not run** against a real project.
+
+**Tradeoffs / to validate:**
+- Clerk **development** keys (`pk_test_`) work on `*.web.app`.
+- A Clerk **production** instance (`pk_live_`) needs a domain you own, with DNS records, so going live with Clerk means adding a custom domain to the dashboard site.
+
+## D51. Browser calls from the dashboard's Talk page (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day; **not tried end to end** (the bot isn't on Pipecat Cloud yet).
+
+| Question | Options | Chosen |
+|---|---|---|
+| What site visitors get for "try the agent" | A browser call button · hide the demo in production | **Call button** |
+| Who can start a call (each costs Sarvam and Gemini credit) | Signed-in dashboard users only · anyone, with a daily cap | **Signed-in only** |
+| Which customer the agent calls | Pick from a list · always one demo customer | **Pick from the list** |
+
+**How it's built:**
+- **API (`web/talk.py`):**
+  - `GET /api/talk` returns whether calls are turned on, plus the consented customers (no phone numbers).
+  - `POST /api/talk/start {"customer_id"}`:
+    - refuses unknown or unconsented customers (D9);
+    - then calls Pipecat Cloud's `POST /v1/public/{agent}/start` with `createDailyRoom: true` and `body: {"customer_id"}`, which the bot reads in `pick_customer()`;
+    - returns only the Daily room URL and its meeting token.
+  - The Pipecat key never reaches the browser.
+  - The Daily room expires after 12 minutes (the bot's own limit is 10).
+  - Pipecat errors 409/429 become "starting up or at capacity, try again"; others become a 502 that doesn't include the key.
+- **Turning it on:** set `PIPECAT_PUBLIC_KEY` (and `PIPECAT_AGENT`, default `feedback-agent`) on the API. `deploy/cloudrun.sh` stores the key in Secret Manager and keeps it on later runs. With no key, the page says calls are off and points to the local bot.
+- **Dashboard (`apps/dashboard/src/pages/talk.tsx`, route `/talk`, "Talk" in the nav):**
+  - a customer picker;
+  - Start call, then Hang up, with a status line and timer;
+  - live captions from the bot's transcription events;
+  - after the call, a pointer to where it will show up once extracted.
+- **Client:** `@pipecat-ai/client-js` 1.16.0, `client-react` 1.11.0 and `daily-transport` 1.7.2, pinned exactly. The page loads separately, so the call client (about 134 KB gzipped) only downloads when someone opens Talk.
+- **Site:** `deploy/firebase.sh` points the site's "try it" button at the dashboard's `/talk`. Locally it still goes to `localhost:7860/client/`.
+
+**Checked:** 9 tests in `tests/test_talk_d51.py` (Pipecat faked):
+- login is required;
+- only consented customers are listed;
+- the right request goes to Pipecat and only the room comes back;
+- unknown and unconsented customers are refused;
+- calls are off without a key;
+- Pipecat errors are explained without leaking the key;
+- the internet-facing app (Cloud Run) serves the routes.
+
+Typecheck, lint and build pass. **Not checked:**
+- a real call (needs the bot on Pipecat Cloud and the key);
+- the page in a browser (Clerk isn't set up locally).
+
+**Tradeoffs / to validate:**
+- The main dashboard bundle grew from 105 to 154 KB gzipped after splitting Talk out; the cause isn't pinned down.
+- The live captions depend on the bot sending RTVI transcription events over Daily. If none show, the call still works.

@@ -1,7 +1,13 @@
-"""SQLite data layer (decision.md D8, D25).
+"""Data layer: SQLite locally, Postgres when DATABASE_URL is set (decision.md D8, D25, D45).
 
-Plain `sqlite3` + SQL, no ORM: 6 tables, a handful of queries, and every query is
-visible in this file. Swapping to Postgres later means changing this module only.
+Plain SQL, no ORM: 6 tables, a handful of queries, and every query is visible in this
+file or web/queries.py. Queries are written once, with `?` and `:name` placeholders; the
+Postgres connection translates them. The few places the two dialects really differ (JSON
+arrays, the schema's default timestamp) go through the helpers at the bottom of the
+connection section, `json_rows()`, `json_get()` and `json_false()`.
+
+    DATABASE_URL=postgresql://...   Postgres (deployed: the bot on Pipecat Cloud and the API share it)
+    FEEDBACK_DB=data/x.db           SQLite file (default data/feedback.db)
 
 Tables:
     campaigns          - what a business is running calls for (D37)
@@ -13,8 +19,10 @@ Tables:
 """
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 
 import campaigns as cmp
@@ -67,7 +75,8 @@ CREATE TABLE IF NOT EXISTS calls (
     extraction_error  TEXT,
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
     campaign_id       TEXT REFERENCES campaigns(id),
-    campaign_version  INTEGER                     -- the version the agent was given (D37)
+    campaign_version  INTEGER,                    -- the version the agent was given (D37)
+    latency           TEXT                        -- JSON list of per-reply latency rows (D47)
 );
 
 CREATE TABLE IF NOT EXISTS feedback (
@@ -94,10 +103,11 @@ CREATE TABLE IF NOT EXISTS escalations (
     call_id     TEXT NOT NULL REFERENCES calls(id) ON DELETE CASCADE,
     issue       TEXT NOT NULL,
     severity    TEXT NOT NULL,
-    status      TEXT NOT NULL DEFAULT 'open',
+    status      TEXT NOT NULL DEFAULT 'open',     -- open | resolved | invalid (D43)
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     source      TEXT NOT NULL DEFAULT 'live',     -- live | post_call
-    trigger     TEXT                              -- campaign trigger id, 'safety' or 'other'
+    trigger     TEXT,                             -- campaign trigger id, 'safety' or 'other'
+    note        TEXT                              -- why a ticket was marked invalid
 );
 
 CREATE INDEX IF NOT EXISTS idx_calls_customer ON calls(customer_id);
@@ -113,15 +123,24 @@ _ADDED_COLUMNS = [
     ("feedback", "triggers_hit", "TEXT NOT NULL DEFAULT '[]'"),
     ("escalations", "source", "TEXT NOT NULL DEFAULT 'live'"),
     ("escalations", "trigger", "TEXT"),
+    ("escalations", "note", "TEXT"),
+    ("calls", "latency", "TEXT"),
 ]
 
 
 def _migrate(conn) -> None:
     for table, column, decl in _ADDED_COLUMNS:
+        if dialect(conn) == "postgres":
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {decl}")
+            continue
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if column not in have:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_campaign ON calls(campaign_id, campaign_version)")
+
+
+def _backfill(conn) -> None:
+    """Cheap enough for every connection: the default campaign, and rows without a campaign."""
     if conn.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0] == 0:
         create_campaign(conn, cmp.DEFAULT_CAMPAIGN["name"], cmp.DEFAULT_CAMPAIGN,
                         campaign_id=cmp.DEFAULT_CAMPAIGN_ID)
@@ -136,19 +155,156 @@ def db_path() -> Path:
     return Path(os.getenv("FEEDBACK_DB", DEFAULT_DB))
 
 
-@contextmanager
-def connect(path: Path | None = None):
-    """Open the DB, create tables, auto-seed customers on first use, commit on exit."""
-    path = path or db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")  # bot writes while the dashboard reads
-    conn.executescript(SCHEMA)
+def database_url() -> str | None:
+    url = os.getenv("DATABASE_URL", "").strip()
+    return url if url.startswith(("postgres://", "postgresql://")) else None
+
+
+class _SQLiteConn(sqlite3.Connection):
+    dialect = "sqlite"
+
+
+class Row(tuple):
+    """A Postgres row that behaves like sqlite3.Row: by index, by name, dict(row), unpacking."""
+
+    def __new__(cls, keys: list[str], values):
+        row = super().__new__(cls, values)
+        row._keys = keys
+        return row
+
+    def keys(self):
+        return list(self._keys)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return tuple.__getitem__(self, self._keys.index(key))
+        return tuple.__getitem__(self, key)
+
+
+def _row_factory(cursor):
+    keys = [d.name for d in cursor.description] if cursor.description else []
+    # AVG() comes back as Decimal in Postgres and float in SQLite; keep it a float everywhere.
+    return lambda values: Row(keys, [float(v) if isinstance(v, Decimal) else v for v in values])
+
+
+_LITERAL_OR_PLACEHOLDER = re.compile(r"'(?:[^']|'')*'|(?<![:\w]):([A-Za-z_]\w*)|\?|%")
+
+
+def _to_pg(sql: str) -> str:
+    """`?` -> `%s`, `:name` -> `%(name)s`, `%` -> `%%`, leaving quoted literals alone."""
+    def sub(m):
+        tok = m.group(0)
+        if tok.startswith("'"):
+            return tok.replace("%", "%%")
+        if tok == "?":
+            return "%s"
+        if tok == "%":
+            return "%%"
+        return f"%({m.group(1)})s"
+    return _LITERAL_OR_PLACEHOLDER.sub(sub, sql)
+
+
+class PostgresConn:
+    """The slice of the sqlite3.Connection API this project uses, on top of psycopg."""
+
+    dialect = "postgres"
+
+    def __init__(self, url: str):
+        import psycopg
+        self.raw = psycopg.connect(url, row_factory=_row_factory)
+
+    def execute(self, sql: str, params=()):
+        cur = self.raw.cursor()
+        if params:
+            cur.execute(_to_pg(sql), params)
+        else:
+            cur.execute(sql)
+        return cur
+
+    def executemany(self, sql: str, seq):
+        seq = list(seq)
+        cur = self.raw.cursor()
+        if seq:
+            cur.executemany(_to_pg(sql), seq)
+        return cur
+
+    def executescript(self, script: str):
+        self.raw.execute(script)
+
+    def commit(self):
+        self.raw.commit()
+
+    def close(self):
+        self.raw.close()
+
+
+def dialect(conn) -> str:
+    return getattr(conn, "dialect", "sqlite")
+
+
+def json_rows(conn, column: str, alias: str) -> str:
+    """FROM-clause item: one row per element of a JSON-array column, its element in `alias.value`."""
+    if dialect(conn) == "postgres":
+        return f"jsonb_array_elements({column}::jsonb) AS {alias}(value)"
+    return f"json_each({column}) {alias}"
+
+
+def json_get(conn, alias: str, key: str) -> str:
+    """A field of a json_rows() element, as text."""
+    if dialect(conn) == "postgres":
+        return f"({alias}.value->>'{key}')"
+    return f"json_extract({alias}.value, '$.{key}')"
+
+
+def json_false(conn, alias: str, key: str) -> str:
+    """Condition: a boolean field of a json_rows() element is false."""
+    if dialect(conn) == "postgres":
+        return f"({alias}.value->>'{key}') = 'false'"
+    return f"json_extract({alias}.value, '$.{key}') = 0"
+
+
+_PG_NOW = "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"  # same text as SQLite's datetime('now')
+_PG_READY: set[str] = set()  # schema created once per process, not on every request
+
+
+def _setup(conn) -> None:
+    if dialect(conn) == "postgres":
+        conn.executescript(SCHEMA.replace("datetime('now')", _PG_NOW))
+    else:
+        conn.executescript(SCHEMA)
     if conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0] == 0 and SEED_FILE.exists():
         seed_customers(conn, json.loads(SEED_FILE.read_text()))
     _migrate(conn)
+    _backfill(conn)
+
+
+@contextmanager
+def connect(path: Path | None = None, url: str | None = None):
+    """Open the DB, create tables, auto-seed customers on first use, commit on exit.
+
+    Postgres if `url` is given or DATABASE_URL is set (and no explicit SQLite `path`).
+    """
+    url = url or (None if path else database_url())
+    if url:
+        conn = PostgresConn(url)
+        try:
+            if url not in _PG_READY:
+                _setup(conn)
+                _PG_READY.add(url)
+            else:
+                _backfill(conn)
+            conn.commit()
+        except Exception:
+            conn.close()
+            raise
+    else:
+        path = path or db_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, factory=_SQLiteConn)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")  # bot writes while the dashboard reads
+        _setup(conn)
     try:
         yield conn
         conn.commit()
@@ -172,7 +328,7 @@ def seed_customers(conn, customers: list[dict]) -> None:
     )
 
 
-def _customer(row: sqlite3.Row) -> dict:
+def _customer(row) -> dict:
     c = dict(row)
     c["consented"] = bool(c["consented"])
     c["past_tickets"] = json.loads(c["past_tickets"])
@@ -192,15 +348,19 @@ def upsert_call(conn, call: dict) -> None:
     """Idempotent: re-ingesting the same call updates it instead of duplicating."""
     conn.execute(
         """INSERT INTO calls (id, customer_id, channel, duration_s, outcome, callback_time, turns,
-                              campaign_id, campaign_version)
+                              campaign_id, campaign_version, latency)
            VALUES (:id, :customer_id, :channel, :duration_s, :outcome, :callback_time, :turns,
-                   :campaign_id, :campaign_version)
+                   :campaign_id, :campaign_version, :latency)
            ON CONFLICT(id) DO UPDATE SET outcome=excluded.outcome, duration_s=excluded.duration_s,
                callback_time=excluded.callback_time, turns=excluded.turns,
-               campaign_id=COALESCE(excluded.campaign_id, campaign_id),
-               campaign_version=COALESCE(excluded.campaign_version, campaign_version)""",
+               campaign_id=COALESCE(excluded.campaign_id, calls.campaign_id),
+               campaign_version=COALESCE(excluded.campaign_version, calls.campaign_version),
+               latency=COALESCE(excluded.latency, calls.latency)""",
         {"campaign_id": None, "campaign_version": None, **call,
-         "turns": json.dumps(call["turns"], ensure_ascii=False)},
+         "turns": json.dumps(call["turns"], ensure_ascii=False),
+         # Kept in the database because on Pipecat Cloud the call's files are gone once the
+         # session ends (D47).
+         "latency": json.dumps(call["latency"]) if call.get("latency") else None},
     )
 
 
@@ -211,11 +371,19 @@ def set_extraction_status(conn, call_id: str, status: str, error: str | None = N
 
 def save_feedback(conn, call_id: str, fb: dict, model: str, dropped_quotes: int) -> None:
     conn.execute(
-        """INSERT OR REPLACE INTO feedback
+        """INSERT INTO feedback
            (call_id, feedback_depth, overall_sentiment, overall_rating, would_recommend, summary,
             topics, issues, suggestions, languages, follow_up_needed, follow_up_reason,
             dropped_quotes, model, triggers_hit)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(call_id) DO UPDATE SET feedback_depth=excluded.feedback_depth,
+               overall_sentiment=excluded.overall_sentiment, overall_rating=excluded.overall_rating,
+               would_recommend=excluded.would_recommend, summary=excluded.summary,
+               topics=excluded.topics, issues=excluded.issues, suggestions=excluded.suggestions,
+               languages=excluded.languages, follow_up_needed=excluded.follow_up_needed,
+               follow_up_reason=excluded.follow_up_reason, dropped_quotes=excluded.dropped_quotes,
+               model=excluded.model, triggers_hit=excluded.triggers_hit,
+               extracted_at=excluded.extracted_at""",
         (call_id, fb["feedback_depth"], fb["overall_sentiment"], fb["overall_rating"],
          fb["would_recommend"], fb["summary"],
          json.dumps(fb["topics"], ensure_ascii=False), json.dumps(fb["issues"], ensure_ascii=False),
@@ -226,18 +394,29 @@ def save_feedback(conn, call_id: str, fb: dict, model: str, dropped_quotes: int)
 
 
 def save_escalations(conn, call_id: str, escalations: list[dict], source: str = "live") -> None:
-    """INSERT OR IGNORE on the ticket id, so re-ingesting a call never duplicates a ticket."""
+    """Ignored on a duplicate ticket id, so re-ingesting a call never duplicates a ticket."""
     conn.executemany(
-        """INSERT OR IGNORE INTO escalations (ticket, call_id, issue, severity, source, trigger)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+        """INSERT INTO escalations (ticket, call_id, issue, severity, source, trigger)
+           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
         [(e["ticket"], call_id, e["issue"], e["severity"], source, e.get("trigger"))
          for e in escalations],
     )
 
 
+def mark_escalation_invalid(conn, ticket: str, note: str) -> bool:
+    """A ticket that should never have been raised (e.g. from a mistranscription, D43).
+
+    The row is kept, so the mistake stays visible, but it is no longer 'open', so it drops
+    out of the open-ticket counts and loses its Resolve button.
+    """
+    cur = conn.execute("UPDATE escalations SET status = 'invalid', note = ? WHERE ticket = ?",
+                       (note, ticket))
+    return cur.rowcount == 1
+
+
 # ---------- campaigns (D37) ----------
 
-def _version(row: sqlite3.Row) -> dict:
+def _version(row) -> dict:
     v = dict(row)
     v["topics"], v["triggers"] = json.loads(v["topics"]), json.loads(v["triggers"])
     return v
