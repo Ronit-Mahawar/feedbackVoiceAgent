@@ -24,6 +24,7 @@ const links = [
   { to: '/', label: 'Overview', end: true },
   { to: '/escalations', label: 'Escalations' },
   { to: '/campaigns', label: 'Campaigns' },
+  { to: '/customers', label: 'Customers' },
   { to: '/talk', label: 'Talk' },
 ]
 

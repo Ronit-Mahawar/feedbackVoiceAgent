@@ -20,6 +20,7 @@ Tables:
 import json
 import os
 import re
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from decimal import Decimal
@@ -125,6 +126,7 @@ _ADDED_COLUMNS = [
     ("escalations", "trigger", "TEXT"),
     ("escalations", "note", "TEXT"),
     ("calls", "latency", "TEXT"),
+    ("campaigns", "owner", "TEXT"),  # lowercase email of the workspace it belongs to (D53)
 ]
 
 
@@ -137,6 +139,7 @@ def _migrate(conn) -> None:
         if column not in have:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_campaign ON calls(campaign_id, campaign_version)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_campaigns_owner ON campaigns(owner)")
 
 
 def _backfill(conn) -> None:
@@ -422,8 +425,10 @@ def _version(row) -> dict:
     return v
 
 
-def create_campaign(conn, name: str, data: dict, campaign_id: str | None = None) -> str:
-    """Create a campaign and its version 1. Raises campaigns.CampaignError on bad input."""
+def create_campaign(conn, name: str, data: dict, campaign_id: str | None = None,
+                    owner: str | None = None) -> str:
+    """Create a campaign and its version 1. Raises campaigns.CampaignError on bad input.
+    `owner` is the workspace's email (D53); None = nobody's until `python -m db.assign_owner`."""
     name = cmp.clean(name)
     if not name or len(name) > 80:
         raise cmp.CampaignError(["Campaign name is required (80 characters or fewer)."])
@@ -432,7 +437,8 @@ def create_campaign(conn, name: str, data: dict, campaign_id: str | None = None)
     cid, i = base, 2
     while conn.execute("SELECT 1 FROM campaigns WHERE id = ?", (cid,)).fetchone():
         cid, i = f"{base}-{i}", i + 1
-    conn.execute("INSERT INTO campaigns (id, name) VALUES (?, ?)", (cid, name))
+    conn.execute("INSERT INTO campaigns (id, name, owner) VALUES (?, ?, ?)",
+                 (cid, name, owner.strip().lower() if owner else None))
     _insert_version(conn, cid, 1, version)
     return cid
 
@@ -482,13 +488,63 @@ def campaign_versions(conn, campaign_id: str) -> list[dict]:
            WHERE v.campaign_id = ? ORDER BY v.version DESC""", (campaign_id,))]
 
 
-def list_campaigns(conn) -> list[dict]:
-    return [dict(r) for r in conn.execute("""
-        SELECT c.id, c.name, c.created_at,
+def list_campaigns(conn, owner: str | None = None) -> list[dict]:
+    """All campaigns, or only one workspace's when `owner` is given (D53)."""
+    where, args = ("WHERE c.owner = ?", (owner,)) if owner is not None else ("", ())
+    return [dict(r) for r in conn.execute(f"""
+        SELECT c.id, c.name, c.created_at, c.owner,
                (SELECT MAX(version) FROM campaign_versions v WHERE v.campaign_id = c.id) AS version,
                (SELECT COUNT(*) FROM customers u WHERE u.campaign_id = c.id) AS customers,
                (SELECT COUNT(*) FROM calls k WHERE k.campaign_id = c.id) AS calls
-        FROM campaigns c ORDER BY c.created_at, c.id""")]
+        FROM campaigns c {where} ORDER BY c.created_at, c.id""", args)]
+
+
+def campaign_owner(conn, campaign_id: str) -> tuple[bool, str | None]:
+    """(exists, owner) for a campaign."""
+    row = conn.execute("SELECT owner FROM campaigns WHERE id = ?", (campaign_id,)).fetchone()
+    return (row is not None, row["owner"] if row else None)
+
+
+def list_customers_of(conn, owner: str) -> list[dict]:
+    """A workspace's customers: those in its campaigns (D53)."""
+    return [_customer(r) for r in conn.execute("""
+        SELECT u.* FROM customers u JOIN campaigns c ON c.id = u.campaign_id
+        WHERE c.owner = ? ORDER BY u.name, u.id""", (owner,))]
+
+
+def customer_owner(conn, customer_id: str) -> tuple[bool, str | None]:
+    row = conn.execute("""SELECT c.owner FROM customers u LEFT JOIN campaigns c ON c.id = u.campaign_id
+                          WHERE u.id = ?""", (customer_id,)).fetchone()
+    return (row is not None, row["owner"] if row else None)
+
+
+CUSTOMER_FIELDS = ("name", "phone", "product", "consented", "language_hint", "campaign_id")
+
+
+def add_customer(conn, data: dict) -> str:
+    """Insert a validated customer (customers.validate_customer) with a fresh id."""
+    cid = "cu_" + secrets.token_hex(4)
+    while conn.execute("SELECT 1 FROM customers WHERE id = ?", (cid,)).fetchone():
+        cid = "cu_" + secrets.token_hex(4)
+    cols = ["id", *[k for k in CUSTOMER_FIELDS if k in data]]
+    vals = [cid, *[int(data[k]) if k == "consented" else data[k] for k in cols[1:]]]
+    conn.execute(f"INSERT INTO customers ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
+    return cid
+
+
+def update_customer(conn, customer_id: str, changes: dict) -> bool:
+    changes = {k: (int(v) if k == "consented" else v) for k, v in changes.items() if k in CUSTOMER_FIELDS}
+    if not changes:
+        return False
+    cur = conn.execute(f"UPDATE customers SET {', '.join(f'{k} = ?' for k in changes)} WHERE id = ?",
+                       (*changes.values(), customer_id))
+    return cur.rowcount == 1
+
+
+def assign_unowned(conn, owner: str) -> int:
+    """Give every campaign without an owner (data from before D53) to this workspace."""
+    cur = conn.execute("UPDATE campaigns SET owner = ? WHERE owner IS NULL", (owner.strip().lower(),))
+    return cur.rowcount
 
 
 def set_customer_campaign(conn, customer_id: str, campaign_id: str) -> bool:

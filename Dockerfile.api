@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 COPY ./web web
 COPY ./db db
-COPY ./campaigns.py ./
+COPY ./campaigns.py ./customers.py ./
 COPY ./data/customers.json data/customers.json
 
 RUN useradd --create-home api

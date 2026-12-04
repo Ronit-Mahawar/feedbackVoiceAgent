@@ -259,6 +259,63 @@ DATABASE_URL='postgresql://...' uv run python -m extraction.ingest    # retries 
 TEST_DATABASE_URL=postgresql://user@127.0.0.1:5432/throwaway uv run pytest tests/test_postgres_d45.py   # wipes that database
 ```
 
+### Phase 7: real phone calls through Twilio or Telnyx (D52)
+
+The agent rings a real phone. Twilio streams the call audio to `agent/phone.py` on this Mac through ngrok; the conversation, transcript and extraction are the same as for browser calls (`channel` is `twilio`).
+
+**One-time setup** (all free):
+1. **Twilio:** sign up at twilio.com (free trial). Verify your own number at sign-up.
+   - Get a phone number: Console → Phone Numbers → Buy a number. It's paid from the trial credit.
+   - Allow India: Voice → Settings → Geo permissions → tick India.
+   - Add a friend: Phone Numbers → Verified Caller IDs → add their number. They read you the code they get.
+2. **ngrok:** sign up at ngrok.com (free), `brew install ngrok`, then `ngrok config add-authtoken <token>`. Claim your free static domain in the ngrok dashboard (Domains), so the address doesn't change between runs.
+3. **`.env`** (root): `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` (the Twilio number, `+1...`) and `PHONE_PUBLIC_HOST` (the ngrok domain, no `https://`).
+4. **Real numbers** (database only; `data/customers.json` is in git):
+   ```bash
+   uv run python -m db.set_customer c005 --phone +91XXXXXXXXXX
+   uv run python -m db.set_customer c006 --name "Friend" --phone +91XXXXXXXXXX --product "Acme kettle" --consented
+   uv run python -m db.set_customer --list
+   ```
+
+**Each time** (three terminals):
+```bash
+uv run python agent/phone.py                                  # 1. phone server on 127.0.0.1:7861
+ngrok http 7861 --url <your-static-domain>.ngrok-free.app     # 2. public address
+uv run python agent/dial.py c005                              # 3. rings c005's phone
+```
+Pick up, press a key after Twilio's trial announcement, and talk. The call shows up in the dashboard like any other once it's extracted.
+
+**Telnyx instead of Twilio** (used automatically when `TELNYX_API_KEY` is in `.env`): create a Call Control application with webhook `https://<ngrok host>/telnyx/events` and your outbound voice profile (allow India under its destinations), assign your Telnyx number to it, then set `TELNYX_CONNECTION_ID` and `TELNYX_FROM_NUMBER`. Trial accounts call only their one verified number and can only buy numbers from their own country (see D52).
+
+**Security:** only `phone.py` is exposed, never the dev runner on 7860 (its `/start` and browser routes are open to anyone). `phone.py` starts the agent only for a stream URL carrying a token from `dial.py`: signed, names the customer, valid for 5 minutes, works once.
+
+### Phase 8: workspaces, customers and browser calls from the dashboard (D53)
+
+Everyone on `ALLOWED_EMAILS` signs in with Clerk and gets **their own workspace**: their campaigns, plus the customers, calls and tickets in them. Nobody sees anyone else's.
+
+**Run it locally** (three terminals):
+```bash
+uv run python -m web          # API on 127.0.0.1:8050 (reads .env)
+uv run python agent/bot.py    # the agent on localhost:7860; the Talk page calls it
+pnpm dev:app                  # dashboard on http://localhost:5173
+```
+
+**A new user's first steps:** Campaigns → create one; Customers → add some (form or CSV) and tick consent; Talk → pick a customer and start the call; the results appear on Overview.
+
+**CSV format** (header row required; only consented customers can be called):
+```
+name,phone,product,consented,language
+Priya Sharma,+919812345678,Acme blender,yes,hinglish
+```
+
+**Adding a person:** put their email in `ALLOWED_EMAILS` (comma-separated) and restart the API. They start with an empty workspace.
+
+**Data from before workspaces** belongs to nobody until assigned:
+```bash
+uv run python -m db.assign_owner you@example.com --dry-run
+uv run python -m db.assign_owner you@example.com
+```
+
 ## 5. Bugs and difficulties (good interview material)
 
 ### Bug 1: WER said a perfect transcript was 75% wrong

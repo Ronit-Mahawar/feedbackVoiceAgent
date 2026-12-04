@@ -1,11 +1,15 @@
-// Talk to the agent from the browser (decision.md D51). The API asks Pipecat Cloud for a
-// Daily room with the bot in it; the browser joins that room. Signed-in users only.
+// Talk to the agent from the browser (decision.md D51, D53). Signed-in users only, and only
+// their own consented customers. Two ways, chosen by the API:
+// - cloud: the API asks Pipecat Cloud for a Daily room with the bot in it; the browser joins it.
+// - local: the browser starts a WebRTC call on the bot running on this computer (agent/bot.py),
+//   telling it which customer to play.
 import { PipecatClient } from '@pipecat-ai/client-js'
 import {
   PipecatClientAudio, PipecatClientProvider, usePipecatClient, usePipecatClientTransportState,
   usePipecatConversation, type BotOutputText,
 } from '@pipecat-ai/client-react'
 import { DailyTransport } from '@pipecat-ai/daily-transport'
+import { SmallWebRTCTransport } from '@pipecat-ai/small-webrtc-transport'
 import { Mic, PhoneOff } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
@@ -19,17 +23,30 @@ import { cn } from '@/lib/utils'
 
 interface TalkInfo {
   configured: boolean
+  mode: 'cloud' | 'local' | 'off'
   customers: { id: string; name: string; product: string | null; campaign_id: string | null }[]
 }
-interface Room { url: string; token: string; session_id: string | null }
+type Room =
+  | { mode: 'cloud'; url: string; token: string; session_id: string | null }
+  | { mode: 'local'; start_url: string; customer_id: string }
 
 export function TalkPage() {
+  const info = useApiQuery<TalkInfo>('/api/talk')
+  if (info.isPending) return <Loading />
+  if (info.error) return <AccessProblem error={info.error} />
+  return <TalkWithClient info={info.data} />
+}
+
+function TalkWithClient({ info }: { info: TalkInfo }) {
   // One client for the page's lifetime; nothing touches the mic until a call starts.
-  const [client] = useState(() => new PipecatClient({ transport: new DailyTransport(), enableMic: true, enableCam: false }))
+  const [client] = useState(() => new PipecatClient({
+    transport: info.mode === 'local' ? new SmallWebRTCTransport() : new DailyTransport(),
+    enableMic: true, enableCam: false,
+  }))
   useEffect(() => () => { void client.disconnect() }, [client])
   return (
     <PipecatClientProvider client={client}>
-      <Talk />
+      <Talk info={info} />
       <PipecatClientAudio />
     </PipecatClientProvider>
   )
@@ -38,8 +55,7 @@ export function TalkPage() {
 const LIVE = new Set(['connected', 'ready'])
 const BUSY = new Set(['initializing', 'initialized', 'authenticating', 'authenticated', 'connecting'])
 
-function Talk() {
-  const info = useApiQuery<TalkInfo>('/api/talk')
+function Talk({ info }: { info: TalkInfo }) {
   const api = useApi()
   const client = usePipecatClient()
   const state = usePipecatClientTransportState()
@@ -50,9 +66,7 @@ function Talk() {
   const live = LIVE.has(state)
   const busy = starting || BUSY.has(state)
 
-  if (info.isPending) return <Loading />
-  if (info.error) return <AccessProblem error={info.error} />
-  const { configured, customers } = info.data
+  const { mode, customers } = info
   const chosen = customer ?? customers[0]?.id
 
   async function start() {
@@ -61,13 +75,23 @@ function Talk() {
     setStarting(true)
     try {
       const room = await api<Room>('/api/talk/start', { method: 'POST', body: { customer_id: chosen } })
-      await client.connect({ url: room.url, token: room.token })
+      if (room.mode === 'local') {
+        await client.startBotAndConnect({
+          endpoint: room.start_url,
+          requestData: { transport: 'webrtc', body: { customer_id: room.customer_id } },
+        })
+      } else {
+        await client.connect({ url: room.url, token: room.token })
+      }
       setStartedAt(Date.now())
     } catch (e) {
+      const text = e instanceof Error ? e.name + ' ' + e.message : String(e)
       setError(e instanceof ApiError ? e.message
-        : e instanceof Error && /permission|notallowed/i.test(e.name + e.message)
+        : /permission|notallowed/i.test(text)
           ? 'The browser blocked the microphone. Allow it for this site and try again.'
-          : `Couldn't connect: ${e instanceof Error ? e.message : String(e)}`)
+          : mode === 'local' && /fetch|network|start/i.test(text)
+            ? "Can't reach the agent on this computer. Start it with: uv run python agent/bot.py"
+            : `Couldn't connect: ${e instanceof Error ? e.message : String(e)}`)
       void client.disconnect()
     } finally {
       setStarting(false)
@@ -78,16 +102,18 @@ function Talk() {
     <div className="grid gap-6 lg:grid-cols-12">
       <Panel className="lg:col-span-5" title="Talk to the agent"
         sub="A real call over the browser, the same agent customers get. It's saved and extracted like any other call.">
-        {!configured ? (
+        {mode === 'off' ? (
           <Alert>
             <AlertTitle>Browser calls are off</AlertTitle>
             <AlertDescription>
               <p>They need the bot on Pipecat Cloud and <code>PIPECAT_PUBLIC_KEY</code> set on the API (guide.md, Phase 6).</p>
-              <p>Locally, run the bot and open <a className="text-brand underline" href="http://localhost:7860/client/">localhost:7860/client</a>.</p>
             </AlertDescription>
           </Alert>
         ) : !customers.length ? (
-          <Empty>No customer has agreed to be called.</Empty>
+          <Empty>
+            No customer in your campaigns has agreed to be called.{' '}
+            <Link className="text-brand underline" to="/customers">Add or update customers</Link>
+          </Empty>
         ) : (
           <div className="space-y-4">
             <div className="space-y-1.5">
@@ -110,6 +136,11 @@ function Talk() {
               <Button className="w-full" disabled={busy} onClick={() => void start()}>
                 <Mic /> {busy ? 'Connecting… the agent can take a few seconds to start' : 'Start call'}
               </Button>
+            )}
+            {mode === 'local' && (
+              <p className="text-xs text-muted-foreground">
+                Uses the agent running on this computer (<code>uv run python agent/bot.py</code>).
+              </p>
             )}
             <Status state={state} startedAt={live ? startedAt : undefined} />
             {error && <p className="text-sm text-destructive" role="alert">{error}</p>}

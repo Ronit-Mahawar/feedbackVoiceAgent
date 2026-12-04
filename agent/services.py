@@ -1,9 +1,10 @@
 """Provider factories. Which STT/TTS runs is picked by env vars, so Phase 0 results
 (or a provider outage) never require code changes - see decision.md D14.
 
-    STT_PROVIDER = deepgram | sarvam          (default deepgram)
+    STT_PROVIDER = deepgram | sarvam | cartesia   (default deepgram; cartesia: D60)
     TTS_PROVIDER = cartesia | elevenlabs | sarvam  (default cartesia)
     LLM_PROVIDER = anthropic | gemini          (default anthropic, see llm_provider.py)
+    LIVE_LLM_PROVIDER = anthropic | gemini | sarvam | groq   (the live agent; default LLM_PROVIDER, D56, D59)
 """
 import os
 import sys
@@ -25,6 +26,7 @@ def _need(name: str) -> str:
 REQUIRED = {
     ("STT_PROVIDER", "deepgram"): ["DEEPGRAM_API_KEY"],
     ("STT_PROVIDER", "sarvam"): ["SARVAM_API_KEY"],
+    ("STT_PROVIDER", "cartesia"): ["CARTESIA_API_KEY"],
     ("TTS_PROVIDER", "cartesia"): ["CARTESIA_API_KEY", "CARTESIA_VOICE_ID"],
     ("TTS_PROVIDER", "elevenlabs"): ["ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID"],
     ("TTS_PROVIDER", "sarvam"): ["SARVAM_API_KEY"],
@@ -41,7 +43,10 @@ def check_env() -> list[str]:
     """
     try:
         missing = [] if llm_provider.api_key() else [llm_provider.api_key_var()]
-    except RuntimeError as e:  # unknown LLM_PROVIDER
+        live_key = llm_provider.live_api_key_var()
+        if not os.getenv(live_key) and live_key not in missing:
+            missing.append(live_key)
+    except RuntimeError as e:  # unknown LLM_PROVIDER / LIVE_LLM_PROVIDER
         missing = [str(e)]
     for var, default in DEFAULTS.items():
         choice = os.getenv(var, default)
@@ -103,6 +108,19 @@ def make_stt():
             # translit = everything romanized, matching how the LLM is told to write (D15)
             mode=os.getenv("SARVAM_STT_MODE", "translit"),
         )
+    if provider == "cartesia":
+        from pipecat.services.cartesia.stt import CartesiaSTTService
+
+        # Cartesia Ink (D60, on trial). One language per connection, so Hindi: Whisper-based
+        # ink-whisper copes with English inside Hindi sentences; Hindi comes back in
+        # Devanagari (the interruption word lists cover it). Ends a transcript on our VAD's stop.
+        return CartesiaSTTService(
+            api_key=_need("CARTESIA_API_KEY"),
+            settings=CartesiaSTTService.Settings(
+                model=os.getenv("CARTESIA_STT_MODEL", "ink-whisper"),
+                language=os.getenv("CARTESIA_STT_LANGUAGE", "hi"),
+            ),
+        )
     raise RuntimeError(f"Unknown STT_PROVIDER={provider}")
 
 
@@ -142,9 +160,28 @@ def make_tts():
 
 
 def make_llm(system_prompt: str):
-    provider = llm_provider.provider()
+    provider = llm_provider.live_provider()
     model = llm_provider.model("live")
     logger.info(f"LLM provider: {provider} ({model})")
+    if provider == "sarvam":
+        from pipecat.services.sarvam.llm import SarvamLLMService
+
+        # sarvam-105b-conversations doesn't reason, so its first token comes in ~0.25 s (D55).
+        # It breaks call rules more often; agent/guards.py enforces those in code (D56).
+        return SarvamLLMService(
+            api_key=_need("SARVAM_API_KEY"),
+            settings=SarvamLLMService.Settings(model=model, system_instruction=system_prompt, max_tokens=512),
+        )
+    if provider == "groq":
+        from pipecat.services.groq.llm import GroqLLMService
+
+        # Qwen on Groq (D59). Reasoning off: the fastest first token (~0.4 s, D55), and it keeps
+        # Qwen's <think> text out of what the agent says. Guards as for Sarvam (D56).
+        return GroqLLMService(
+            api_key=_need("GROQ_API_KEY"),
+            settings=GroqLLMService.Settings(model=model, system_instruction=system_prompt,
+                                             max_completion_tokens=512, reasoning_effort="none"),
+        )
     if provider == "gemini":
         from pipecat.services.google.llm import GoogleLLMService
 

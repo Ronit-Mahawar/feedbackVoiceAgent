@@ -43,6 +43,21 @@ def _starts(frames, min_words=3) -> int:
     return started
 
 
+def _agent_bot():
+    """agent/bot.py by path: a plain `import bot` may find the Pipecat Cloud entry point instead."""
+    mod = sys.modules.get("bot")
+    if mod is not None and hasattr(mod, "user_params"):
+        return mod
+    import importlib.util
+    env = dict(os.environ)
+    spec = importlib.util.spec_from_file_location("agent_bot_d58", ROOT / "agent" / "bot.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    os.environ.clear()
+    os.environ.update(env)  # bot.py loads .env
+    return mod
+
+
 def partial(text):
     return InterimTranscriptionFrame(text=text, user_id="u", timestamp="0")
 
@@ -78,6 +93,14 @@ def test_a_real_sentence_interrupts_from_its_partial():
 
 def test_two_content_words_are_not_enough():
     assert _starts([TALKING, partial("लहंगा बहुत")]) == 0
+
+
+def test_the_bot_needs_two_content_words_now():
+    # D58: 3 words took 0.7-1.7 s to come through in the 4 Dec demos
+    bot = _agent_bot()
+    assert bot.INTERRUPT_MIN_WORDS == 2
+    assert _starts([TALKING, partial("आपको किसने")], min_words=bot.INTERRUPT_MIN_WORDS) == 1
+    assert _starts([TALKING, partial("haan accha लहंगा")], min_words=bot.INTERRUPT_MIN_WORDS) == 0
 
 
 def test_backchannels_dont_pad_the_count():
@@ -123,11 +146,7 @@ def test_legacy_endpoint_is_still_selectable(monkeypatch):
 
 
 def test_bot_uses_the_stop_word_strategy():
-    _env = dict(os.environ)
-    import bot
-    os.environ.clear()
-    os.environ.update(_env)
-    [s] = bot.user_params().user_turn_strategies.start
+    [s] = _agent_bot().user_params().user_turn_strategies.start
     assert isinstance(s, StopWordsUserTurnStartStrategy)
 
 
@@ -168,3 +187,80 @@ def test_bot_closes_turn_starts_on_every_hang_up_path():
     src = (ROOT / "agent" / "bot.py").read_text()
     # end_call (the LLM's goodbye) and hang_up (no response / time limit) both close it.
     assert src.count("turn_start.close()") == 2
+
+
+# ---- D58: talking over the agent for voice_secs interrupts before any words come through ----
+
+def _voice_starts(steps, voice_secs=0.3, closing=False) -> int:
+    """steps: frames, or a number of seconds to wait."""
+    from pipecat.utils.asyncio.task_manager import TaskManager
+    started = 0
+
+    async def run():
+        nonlocal started
+        s = StopWordsUserTurnStartStrategy(min_words=2, voice_secs=voice_secs)
+        from pipecat.utils.base_object import BaseObject
+        await BaseObject.setup(s, TaskManager())
+        if closing:
+            s.close()
+
+        async def fake_start(*_a, **_k):
+            nonlocal started
+            started += 1
+            await s.handle_user_turn_started()
+
+        async def noop(*_a, **_k):
+            pass
+
+        s.report_user_turn_started = fake_start
+        s.trigger_reset_aggregation = noop
+        for step in steps:
+            if isinstance(step, (int, float)):
+                await asyncio.sleep(step)
+            else:
+                await s.process_frame(step)
+        await s.cleanup()
+
+    asyncio.run(run())
+    return started
+
+
+def vad_on():
+    from pipecat.frames.frames import VADUserStartedSpeakingFrame
+    return VADUserStartedSpeakingFrame(start_secs=0.1)
+
+
+def vad_off():
+    from pipecat.frames.frames import VADUserStoppedSpeakingFrame
+    return VADUserStoppedSpeakingFrame(stop_secs=0.2)
+
+
+def test_talking_over_the_agent_interrupts_without_words():
+    assert _voice_starts([TALKING, vad_on(), 0.35]) == 1
+
+
+def test_a_short_sound_does_not():
+    assert _voice_starts([TALKING, vad_on(), 0.1, vad_off(), 0.35]) == 0
+
+
+def test_voice_timer_only_while_the_agent_talks():
+    # agent quiet: words start the turn as before, the timer stays off
+    assert _voice_starts([TALKING, BotStoppedSpeakingFrame(), vad_on(), 0.35]) == 0
+
+
+def test_agent_stopping_on_its_own_cancels_the_timer():
+    assert _voice_starts([TALKING, vad_on(), 0.05, BotStoppedSpeakingFrame(), 0.35]) == 0
+
+
+def test_voice_never_interrupts_the_goodbye():
+    assert _voice_starts([TALKING, vad_on(), 0.35], closing=True) == 0
+
+
+def test_words_first_then_no_second_start_from_the_timer():
+    assert _voice_starts([TALKING, vad_on(), partial("आपको किसने"), 0.35]) == 1
+
+
+def test_bot_turns_on_the_voice_timer():
+    bot = _agent_bot()
+    [s] = bot.user_params().user_turn_strategies.start
+    assert s._voice_secs == bot.INTERRUPT_VOICE_SECS == 0.8

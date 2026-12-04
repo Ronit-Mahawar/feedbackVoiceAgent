@@ -8,6 +8,7 @@ import { ApiError } from '@/lib/api'
 import { CallPage } from '@/pages/call'
 import { CampaignPage } from '@/pages/campaign'
 import { CampaignsPage } from '@/pages/campaigns'
+import { CustomersPage } from '@/pages/customers'
 import { EscalationsPage } from '@/pages/escalations'
 import { OverviewPage } from '@/pages/overview'
 
@@ -65,6 +66,7 @@ export default function App() {
                 <Route path="escalations" element={<EscalationsPage />} />
                 <Route path="campaigns" element={<CampaignsPage />} />
                 <Route path="campaigns/:id" element={<CampaignPage />} />
+                <Route path="customers" element={<CustomersPage />} />
                 <Route path="talk" element={<Suspense fallback={<Loading />}><TalkPage /></Suspense>} />
               </Route>
             </Routes>

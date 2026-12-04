@@ -28,6 +28,9 @@ importers:
       '@pipecat-ai/daily-transport':
         specifier: 1.7.2
         version: 1.7.2(@pipecat-ai/client-js@1.16.0)
+      '@pipecat-ai/small-webrtc-transport':
+        specifier: 1.11.2
+        version: 1.11.2(@pipecat-ai/client-js@1.16.0)
       '@tanstack/react-query':
         specifier: ^5.108.4
         version: 5.108.4(@types/react@19.3.3)(react@19.3.1)
@@ -700,6 +703,11 @@ packages:
 
   '@pipecat-ai/daily-transport@1.7.2':
     resolution: {integrity: sha512-e6dXRvFR63uDzFp+G1xrtxSoKqG2f6tGaaEJl5YuXDv1uIKb6Skzc9aGLFDXgpCR+DH+7J3ub6zE7b24ZppgJg==}
+    peerDependencies:
+      '@pipecat-ai/client-js': ~1.16.0
+
+  '@pipecat-ai/small-webrtc-transport@1.11.2':
+    resolution: {integrity: sha512-BcyxyFS1I+aaBJGGG4bSfD6vyZEzWtqxYm/YtecFSJtDZ6QiHKF+IAY1p9HQy7slAsohdQQTdN9GB1SaYt6zxQ==}
     peerDependencies:
       '@pipecat-ai/client-js': ~1.16.0
 
@@ -2359,6 +2367,9 @@ packages:
     resolution: {integrity: sha512-7AO748wWnIhNqAuaty2ZWHkQHRSNfPVIsPIfwEOWO22AmaoVrWavlOcMR5nzTLNYvp36X220/maaRsrec1G65A==}
     engines: {node: '>=6'}
 
+  lodash@4.18.1:
+    resolution: {integrity: sha512-dMInicTPVE8d1e5otfwmmjlxkZoUpiVLwyeTdUsi/Caj/gfzzblBcCE5sRHV/AsjuCmxWrte2TNGSYuCeCq+0Q==}
+
   log-symbols@6.0.0:
     resolution: {integrity: sha512-i24m8rpwhmPIS4zscNzK6MSEhk0DUWa/8iYQWxhffV8jkI4Phvs3F+quL5xvS0gdQR0FyTCMMH33Y78dDTzzIw==}
     engines: {node: '>=18'}
@@ -3498,6 +3509,13 @@ snapshots:
     dependencies:
       '@daily-co/daily-js': 0.94.0
       '@pipecat-ai/client-js': 1.16.0
+
+  '@pipecat-ai/small-webrtc-transport@1.11.2(@pipecat-ai/client-js@1.16.0)':
+    dependencies:
+      '@daily-co/daily-js': 0.94.0
+      '@pipecat-ai/client-js': 1.16.0
+      dequal: 2.0.3
+      lodash: 4.18.1
 
   '@radix-ui/number@1.1.3': {}
 
@@ -4949,6 +4967,8 @@ snapshots:
     dependencies:
       p-locate: 3.0.0
       path-exists: 3.0.0
+
+  lodash@4.18.1: {}
 
   log-symbols@6.0.0:
     dependencies:

@@ -3,8 +3,9 @@ the JSON columns, decision.md D25); this module only shapes rows into plain dict
 same data feeds both the HTML pages and the JSON API. The JSON helpers write the SQL for
 SQLite or Postgres (D45).
 
-Every query takes an optional scope (D37): {"campaign": id, "version": n}. An empty scope
-means all calls. Topic ids come from each campaign version, so labels are looked up there.
+Every query takes an optional scope (D37): {"campaign": id, "version": n, "owner": email}.
+An empty scope means all calls. With "owner" (D53), only that workspace's campaigns count: the
+JSON API always sets it; the local HTML pages (127.0.0.1, no login) don't. Topic ids come from each campaign version, so labels are looked up there.
 """
 import json
 
@@ -34,6 +35,9 @@ def _scope(scope: dict | None, alias: str = "c") -> tuple[str, list]:
     """SQL condition (always safe to AND onto a WHERE) restricting calls to a campaign/version."""
     scope = scope or {}
     sql, args = "1=1", []
+    if scope.get("owner") is not None:
+        sql += f" AND {alias}.campaign_id IN (SELECT id FROM campaigns WHERE owner = ?)"
+        args.append(scope["owner"])
     if scope.get("campaign"):
         sql += f" AND {alias}.campaign_id = ?"
         args.append(scope["campaign"])

@@ -2,7 +2,7 @@
 
 export type Sentiment = 'positive' | 'negative' | 'neutral' | 'mixed' | 'unknown' | null
 
-export interface Me { id: string; email: string; is_demo: boolean }
+export interface Me { id: string; email: string; is_demo: boolean; has_campaigns: boolean }
 
 export interface CampaignVersionSummary { version: number; created_at: string; calls: number }
 
@@ -126,6 +126,17 @@ export interface CampaignListItem {
 }
 
 export interface Customer { id: string; name: string; product: string; campaign_id: string }
+
+export interface CustomerFull {
+  id: string; name: string; phone: string; product: string | null; consented: boolean
+  language_hint: string | null; campaign_id: string
+}
+
+export interface CustomersResponse {
+  customers: CustomerFull[]
+  campaigns: { id: string; name: string }[]
+  limits: { csv_rows: number; languages: string[] }
+}
 
 export interface CampaignDetail {
   campaign_id: string

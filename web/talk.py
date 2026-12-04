@@ -4,8 +4,13 @@ Only signed-in dashboard users reach these routes (the /api router checks the Cl
 so strangers can't spend the Sarvam/Gemini credit. The Pipecat key stays on the server; the
 browser only gets a Daily room URL and a meeting token for this one call.
 
-    PIPECAT_PUBLIC_KEY  Pipecat Cloud public API key (pk_...). Unset = Talk is turned off.
+    PIPECAT_PUBLIC_KEY  Pipecat Cloud public API key (pk_...). Set = calls go to Pipecat Cloud.
     PIPECAT_AGENT       the agent name from pcc-deploy.toml (default feedback-agent)
+    LOCAL_BOT_URL       the local bot (agent/bot.py, e.g. http://localhost:7860). Used when there
+                        is no Pipecat key; `python -m web` sets it by default (D53). The browser
+                        then starts the call on that bot directly, for the customer chosen here.
+
+Modes: "cloud" (Pipecat key), "local" (LOCAL_BOT_URL), "off" (neither).
 """
 import json
 import os
@@ -21,6 +26,16 @@ ROOM_MINUTES = 12  # a little over the bot's own 10-minute limit (pcc-deploy.tom
 
 def configured() -> bool:
     return bool(os.getenv("PIPECAT_PUBLIC_KEY", "").strip())
+
+
+def local_bot_url() -> str:
+    return os.getenv("LOCAL_BOT_URL", "").strip().rstrip("/")
+
+
+def mode() -> str:
+    if configured():
+        return "cloud"
+    return "local" if local_bot_url() else "off"
 
 
 def callable_customers(customers: list[dict]) -> list[dict]:
@@ -42,6 +57,10 @@ def start_session(customer_id: str, post=_post) -> dict:
     `{"customer_id": ...}` as its body (agent/bot.py pick_customer)."""
     key = os.getenv("PIPECAT_PUBLIC_KEY", "").strip()
     if not key:
+        if local := local_bot_url():
+            # The local dev runner takes the customer in /start's body (agent/bot.py pick_customer).
+            # It only listens on this machine, so it's trusted like the rest of a local setup.
+            return {"mode": "local", "start_url": f"{local}/start", "customer_id": customer_id}
         raise HTTPException(503, {"code": "talk_not_configured",
                                   "message": "Browser calls are off: set PIPECAT_PUBLIC_KEY on the API."})
     agent = os.getenv("PIPECAT_AGENT", "feedback-agent").strip()
@@ -65,4 +84,5 @@ def start_session(customer_id: str, post=_post) -> dict:
                                   "message": "Can't reach Pipecat Cloud."}) from None
     if not res.get("dailyRoom") or not res.get("dailyToken"):
         raise HTTPException(502, {"code": "pipecat_error", "message": "Pipecat Cloud sent no room."})
-    return {"url": res["dailyRoom"], "token": res["dailyToken"], "session_id": res.get("sessionId")}
+    return {"mode": "cloud", "url": res["dailyRoom"], "token": res["dailyToken"],
+            "session_id": res.get("sessionId")}

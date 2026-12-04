@@ -48,6 +48,9 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setenv("FEEDBACK_DB", str(db))
     from db import demo as demo_mod
     demo_mod.build(db)
+    from db.database import assign_unowned, connect
+    with connect() as conn:  # the sample data is the owner's workspace (D53)
+        assign_unowned(conn, "owner@example.com")
     monkeypatch.setenv("CLERK_JWKS_URL", JWKS_URL)
     monkeypatch.setenv("ALLOWED_EMAILS", "owner@example.com, teammate@example.com")
     monkeypatch.setenv("DASHBOARD_ORIGINS", "http://localhost:5173")
@@ -71,7 +74,7 @@ def code(r):
 def test_allowed_email_gets_in(api):
     r = get(api, "/api/me", token())
     assert r.status_code == 200
-    assert r.json() == {"id": "user_1", "email": "owner@example.com", "is_demo": True}
+    assert r.json() == {"id": "user_1", "email": "owner@example.com", "is_demo": True, "has_campaigns": True}
 
 
 @pytest.mark.parametrize("tok, status, why", [

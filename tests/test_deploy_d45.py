@@ -29,7 +29,7 @@ def test_pipecat_cloud_entry_point_exposes_the_bot():
     entry = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(entry)
     assert inspect.iscoroutinefunction(entry.bot)
-    assert set(entry._agent.transport_params) == {"webrtc", "daily"}
+    assert set(entry._agent.transport_params) == {"webrtc", "daily", "twilio", "telnyx"}  # phone: D52
 
 
 def test_images_keep_secrets_and_local_data_out():
@@ -48,7 +48,7 @@ def test_api_image_is_slim_and_self_contained():
     text = (ROOT / "Dockerfile.api").read_text()
     assert "--only-group api" in text
     copies = " ".join(line for line in text.splitlines() if line.startswith("COPY ./"))
-    for needed in ["./web", "./db", "./campaigns.py", "data/customers.json"]:
+    for needed in ["./web", "./db", "./campaigns.py", "./customers.py", "data/customers.json"]:
         assert needed in copies, needed
     for not_needed in ["./agent", "./extraction", "llm_provider"]:
         assert not_needed not in copies, not_needed

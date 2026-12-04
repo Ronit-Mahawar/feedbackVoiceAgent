@@ -51,7 +51,7 @@ def test_start_sends_the_customer_and_returns_only_the_room(api, h, pipecat):
     cid = _consented(api, h)[0]["id"]
     r = api.post("/api/talk/start", json={"customer_id": cid}, headers=h)
     assert r.status_code == 200
-    assert r.json() == {"url": "https://x.daily.co/room", "token": "tok", "session_id": "s1"}
+    assert r.json() == {"mode": "cloud", "url": "https://x.daily.co/room", "token": "tok", "session_id": "s1"}
     assert pipecat["url"] == "https://api.pipecat.daily.co/v1/public/feedback-agent/start"
     assert pipecat["payload"]["body"] == {"customer_id": cid}
     assert pipecat["payload"]["createDailyRoom"] is True

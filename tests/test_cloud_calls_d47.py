@@ -5,6 +5,7 @@ is stored in the database, a failed extraction can be retried from the database,
 ids don't collide between containers.
 """
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -87,7 +88,14 @@ def test_call_ids_from_the_same_second_differ(monkeypatch, tmp_path):
     # agent/bot.py by path: a plain `import bot` may find the Pipecat Cloud entry point instead.
     spec = importlib.util.spec_from_file_location("agent_bot_d47", ROOT / "agent" / "bot.py")
     agent_bot = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(agent_bot)
+    # bot.py loads .env with override=True; put the environment back so DATABASE_URL from .env
+    # can't leak into later tests and send them to the real database.
+    env = dict(os.environ)
+    try:
+        spec.loader.exec_module(agent_bot)
+    finally:
+        os.environ.clear()
+        os.environ.update(env)
     monkeypatch.setattr(agent_bot, "ROOT", tmp_path)
     a, b = agent_bot.CallLog(), agent_bot.CallLog()
     assert a.call_id != b.call_id and a.call_id[:15] == b.call_id[:15]

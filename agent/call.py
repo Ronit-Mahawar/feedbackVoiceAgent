@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import campaigns as cmp  # noqa: E402
 from db.database import connect, get_customer, latest_campaign_version, list_customers  # noqa: E402
+from language import ENGLISH, HINGLISH, say_digits  # noqa: E402,F401  (say_digits: re-exported)
+from language import name as language_name  # noqa: E402
 
 
 class NotCallable(Exception):
@@ -52,6 +54,8 @@ class CallState:
     goodbye: str | None = None
     ended_by: str | None = None           # end_call | goodbye_detector | a guard's outcome (D35)
     campaign_id: str | None = None        # the campaign version the agent was given (D37)
+    language: str = ENGLISH               # the call's language, kept by the bot (D54)
+    guards_used: list[str] = field(default_factory=list)  # code-enforced rules that fired (D56)
     campaign_version: int | None = None
 
     def to_dict(self) -> dict:
@@ -109,21 +113,25 @@ TOOLS = [
 ]
 
 
-def tools_for(cv: dict) -> list[dict]:
-    """The tools with escalate_to_human's `trigger` enum set to this campaign version's triggers."""
+def tools_for(cv: dict, language: str = ENGLISH) -> list[dict]:
+    """The tools with escalate_to_human's `trigger` enum set to this campaign version's triggers,
+    and the goodbye told which language the call is in (D54): text written inside a tool call
+    drifted to English in a Hinglish call, so the language is named right where it's written."""
     tools = copy.deepcopy(TOOLS)
     for t in tools:
         if t["name"] == "escalate_to_human":
             t["properties"]["trigger"]["enum"] = [cmp.SAFETY_ID, *(x["id"] for x in cv["triggers"]), "other"]
+        if t["name"] == "end_call":
+            t["properties"]["goodbye"]["description"] += (
+                f" The customer is speaking {language_name(language)}, so write it in "
+                f"{language_name(language)}.")
+            if language == HINGLISH:
+                note = (" This call is in Hinglish: the goodbye must be Hinglish in Roman script, not English, "
+                        "e.g. 'Bahut shukriya, aapne itna detail mein bataya. Hamari team jaldi contact "
+                        "karegi. Take care!'")
+                t["description"] += note
+                t["properties"]["goodbye"]["description"] += note
     return tools
-
-
-_DIGIT_WORDS = "zero one two three four five six seven eight nine".split()
-
-
-def say_digits(number: str) -> str:
-    """'1015' -> 'one zero one five', so TTS (and the model) read it digit by digit."""
-    return " ".join(_DIGIT_WORDS[int(d)] for d in number)
 
 
 def run_tool(state: CallState, name: str, args: dict) -> dict:
@@ -147,10 +155,11 @@ def run_tool(state: CallState, name: str, args: dict) -> dict:
         # The model only sees the number already written as words. Given "1 0 1 5" it applied
         # the "write numbers as words" voice rule itself and said "ten one five" (D34).
         return {"status": "ticket_created",
-                "ticket_number": say_digits(ticket.split("-")[1]),
-                "next": ("Tell the customer the ticket number exactly as written in ticket_number and "
-                         "that the support team will contact them. Then, if they are calm, carry on "
-                         "with the feedback on a topic they haven't covered yet. If they are upset or "
-                         "want to stop, call end_call with your goodbye. Never write a goodbye as "
-                         "plain text.")}
+                "ticket_number": say_digits(ticket.split("-")[1], state.language),
+                "next": (f"Speak {language_name(state.language)}. "
+                         "Tell the customer the ticket number exactly as written in ticket_number and "
+                         "that the support team will contact them. Then either ask one short follow-up "
+                         "about the problem, or say goodbye with end_call; say goodbye if they sound upset "
+                         "or want to stop. Never describe the customer's mood to them, and never write a "
+                         "goodbye as plain text.")}
     return {"error": f"unknown tool {name}"}

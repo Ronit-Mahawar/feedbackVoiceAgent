@@ -11,6 +11,7 @@ API:    /api/...  same queries and actions as the pages, behind a Clerk login + 
 The overview, escalations and API take ?campaign=<id>&version=<n> to narrow to one campaign.
 """
 import json
+import secrets
 import statistics
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 import campaigns as cmp
+import customers as cust
 from db import database as db
 from db.database import ROOT, connect
 from web import queries as q
@@ -92,15 +94,18 @@ def topic_rows(topics: list[dict]) -> tuple[list[dict], int]:
     return topics, side
 
 
-def get_scope(conn, campaign: str | None, version: int | None) -> dict:
-    """Validated ?campaign=&version= filter; unknown values fall back to 'all'."""
-    known = {c["id"]: c for c in db.list_campaigns(conn)}
+def get_scope(conn, campaign: str | None, version: int | None, owner: str | None = None) -> dict:
+    """Validated ?campaign=&version= filter; unknown values fall back to 'all'. With an owner
+    (the JSON API, D53), only that workspace's campaigns are known and every query is limited
+    to them."""
+    known = {c["id"]: c for c in db.list_campaigns(conn, owner)}
+    base = {"owner": owner} if owner is not None else {}
     if not campaign or campaign not in known:
-        return {"campaign": None, "version": None, "campaigns": list(known.values()), "versions": []}
+        return {**base, "campaign": None, "version": None, "campaigns": list(known.values()), "versions": []}
     versions = db.campaign_versions(conn, campaign)
     if version not in {v["version"] for v in versions}:
         version = None
-    return {"campaign": campaign, "version": version, "campaigns": list(known.values()),
+    return {**base, "campaign": campaign, "version": version, "campaigns": list(known.values()),
             "versions": versions, "name": known[campaign]["name"]}
 
 
@@ -188,11 +193,11 @@ async def create_campaign(request: Request):
     return RedirectResponse(f"/campaigns/{cid}?created=1", status_code=303)
 
 
-def _campaign_ctx(conn, campaign_id: str) -> dict:
+def _campaign_ctx(conn, campaign_id: str, owner: str | None = None) -> dict:
     versions = db.campaign_versions(conn, campaign_id)
     if not versions:
         raise HTTPException(404, "Campaign not found")
-    customers = db.list_customers(conn)
+    customers = db.list_customers(conn) if owner is None else db.list_customers_of(conn, owner)
     return {"campaign_id": campaign_id, "versions": versions, "current": versions[0],
             "members": [c for c in customers if c["campaign_id"] == campaign_id],
             "others": [c for c in customers if c["campaign_id"] != campaign_id],
@@ -280,23 +285,84 @@ class TalkIn(BaseModel):
     customer_id: str
 
 
-def problems(e: cmp.CampaignError) -> HTTPException:
+class CustomerIn(BaseModel):
+    campaign_id: str
+    name: str = ""
+    phone: str = ""
+    product: str = ""
+    consented: bool = False
+    language_hint: str = ""
+
+
+class CustomerPatch(BaseModel):
+    name: str | None = None
+    phone: str | None = None
+    product: str | None = None
+    consented: bool | None = None
+    language_hint: str | None = None
+    campaign_id: str | None = None
+
+
+class CustomerImport(BaseModel):
+    campaign_id: str
+    csv: str
+
+
+def problems(e) -> HTTPException:
     return HTTPException(400, {"code": "invalid", "problems": e.problems})
 
 
 api = APIRouter(prefix="/api", dependencies=[Depends(require_user)])
 
 
+# ---------- workspaces (D53) ----------
+# Every signed-in person has their own workspace: the campaigns they own, and the customers,
+# calls and tickets in those campaigns. Someone else's id answers 404, as if it didn't exist.
+
+def owner_of(user: dict = Depends(require_user)) -> str:
+    return user["email"]
+
+
+def _own_campaign(conn, campaign_id: str, owner: str) -> None:
+    exists, who = db.campaign_owner(conn, campaign_id)
+    if not exists or who != owner:
+        raise HTTPException(404, "Campaign not found")
+
+
+def _own_customer(conn, customer_id: str, owner: str) -> dict:
+    exists, who = db.customer_owner(conn, customer_id)
+    if not exists or who != owner:
+        raise HTTPException(404, "Customer not found")
+    return db.get_customer(conn, customer_id)
+
+
+def _own_call(conn, call_id: str, owner: str) -> None:
+    row = conn.execute("SELECT k.owner FROM calls c LEFT JOIN campaigns k ON k.id = c.campaign_id "
+                       "WHERE c.id = ?", (call_id,)).fetchone()
+    if row is None or row["owner"] != owner:
+        raise HTTPException(404, "Call not found")
+
+
+def _own_ticket(conn, ticket: str, owner: str) -> dict:
+    row = conn.execute("""SELECT e.status, k.owner FROM escalations e JOIN calls c ON c.id = e.call_id
+                          LEFT JOIN campaigns k ON k.id = c.campaign_id WHERE e.ticket = ?""",
+                       (ticket,)).fetchone()
+    if row is None or row["owner"] != owner:
+        raise HTTPException(404, "Ticket not found")
+    return dict(row)
+
+
 @api.get("/me")
 def api_me(user: dict = Depends(require_user)):
     with connect() as conn:
-        return {**user, "is_demo": q.overview(conn)["is_demo"]}
+        has_campaigns = bool(db.list_campaigns(conn, user["email"]))
+        return {**user, "is_demo": q.overview(conn)["is_demo"], "has_campaigns": has_campaigns}
 
 
 @api.get("/overview")
-def api_overview(campaign: str | None = None, version: int | None = None):
+def api_overview(campaign: str | None = None, version: int | None = None, owner: str = Depends(owner_of)):
     with connect() as conn:
-        scope = get_scope(conn, campaign, version)
+        scope = get_scope(conn, campaign, version, owner)
         ov = q.overview(conn, scope)
         topics, _ = topic_rows(q.topic_sentiment(conn, scope))
         return {"overview": ov, "scope": scope, "sentiment_parts": sentiment_bar(ov),
@@ -307,38 +373,39 @@ def api_overview(campaign: str | None = None, version: int | None = None):
 
 
 @api.get("/calls")
-def api_calls(limit: int = 100, campaign: str | None = None, version: int | None = None):
+def api_calls(limit: int = 100, campaign: str | None = None, version: int | None = None,
+              owner: str = Depends(owner_of)):
     with connect() as conn:
-        return q.recent_calls(conn, min(limit, 500), get_scope(conn, campaign, version))
+        return q.recent_calls(conn, min(limit, 500), get_scope(conn, campaign, version, owner))
 
 
 @api.get("/calls/{call_id}")
-def api_call(call_id: str):
+def api_call(call_id: str, owner: str = Depends(owner_of)):
     with connect() as conn:
+        _own_call(conn, call_id, owner)
         call = q.call_detail(conn, call_id)
-        if call is None:
-            raise HTTPException(404, "Call not found")
         cv = (db.get_campaign_version(conn, call["campaign_id"], call["campaign_version"])
               if call.get("campaign_id") else None)
     return {**call, "cv": cv, "latency": latency_stats(call)}
 
 
 @api.get("/escalations")
-def api_escalations(campaign: str | None = None):
+def api_escalations(campaign: str | None = None, owner: str = Depends(owner_of)):
     with connect() as conn:
-        scope = get_scope(conn, campaign, None)
+        scope = get_scope(conn, campaign, None, owner)
         return {"escalations": q.escalations(conn, scope), "scope": scope}
 
 
 @api.post("/escalations/{ticket}/resolve")
-def api_resolve(ticket: str):
+def api_resolve(ticket: str, owner: str = Depends(owner_of)):
     with connect() as conn:
+        _own_ticket(conn, ticket, owner)
         changed = q.resolve_escalation(conn, ticket)
     return {"ticket": ticket, "resolved": changed}
 
 
 @api.post("/escalations/{ticket}/invalid")
-def api_mark_invalid(ticket: str, body: InvalidIn):
+def api_mark_invalid(ticket: str, body: InvalidIn, owner: str = Depends(owner_of)):
     """A ticket raised by mistake, e.g. from a mistranscription (D43, D48). Kept, with the reason."""
     note = body.note.strip()
     if not note:
@@ -346,9 +413,7 @@ def api_mark_invalid(ticket: str, body: InvalidIn):
     if len(note) > 300:
         raise HTTPException(400, {"code": "invalid", "message": "Keep the reason under 300 characters."})
     with connect() as conn:
-        row = conn.execute("SELECT status FROM escalations WHERE ticket = ?", (ticket,)).fetchone()
-        if row is None:
-            raise HTTPException(404, "Ticket not found")
+        row = _own_ticket(conn, ticket, owner)
         if row["status"] != "open":
             raise HTTPException(409, {"code": "not_open", "message": f"{ticket} is already {row['status']}."})
         db.mark_escalation_invalid(conn, ticket, note)
@@ -356,33 +421,39 @@ def api_mark_invalid(ticket: str, body: InvalidIn):
 
 
 @api.get("/campaigns")
-def api_campaigns():
+def api_campaigns(owner: str = Depends(owner_of)):
     with connect() as conn:
-        return [{**c, "versions": db.campaign_versions(conn, c["id"])} for c in db.list_campaigns(conn)]
+        return [{**c, "versions": db.campaign_versions(conn, c["id"])} for c in db.list_campaigns(conn, owner)]
 
 
 @api.post("/campaigns", status_code=201)
-def api_create_campaign(body: CampaignIn):
+def api_create_campaign(body: CampaignIn, owner: str = Depends(owner_of)):
     with connect() as conn:
         try:
-            cid = db.create_campaign(conn, body.name, {**cmp.DEFAULT_CAMPAIGN, "company": body.company})
+            # Ids are global, so a short random suffix keeps one workspace's names from
+            # colliding with (or revealing) another's.
+            slug = cmp.slugify(cmp.clean(body.name)) or "campaign"
+            cid = db.create_campaign(conn, body.name, {**cmp.DEFAULT_CAMPAIGN, "company": body.company},
+                                     campaign_id=f"{slug}-{secrets.token_hex(2)}", owner=owner)
         except cmp.CampaignError as e:
             raise problems(e)
     return {"id": cid}
 
 
 @api.get("/campaigns/{campaign_id}")
-def api_campaign(campaign_id: str):
+def api_campaign(campaign_id: str, owner: str = Depends(owner_of)):
     with connect() as conn:
-        ctx = _campaign_ctx(conn, campaign_id)
+        _own_campaign(conn, campaign_id, owner)
+        ctx = _campaign_ctx(conn, campaign_id, owner)
     ctx.pop("ov")
     return {**ctx, "limits": {**LIMITS, "severities": list(cmp.SEVERITIES)}}
 
 
 @api.put("/campaigns/{campaign_id}")
-def api_save_campaign(campaign_id: str, body: VersionIn):
+def api_save_campaign(campaign_id: str, body: VersionIn, owner: str = Depends(owner_of)):
     with connect() as conn:
-        before = _campaign_ctx(conn, campaign_id)["current"]["version"]
+        _own_campaign(conn, campaign_id, owner)
+        before = _campaign_ctx(conn, campaign_id, owner)["current"]["version"]
         try:
             number = db.save_campaign_version(conn, campaign_id, body.model_dump())
         except cmp.CampaignError as e:
@@ -391,30 +462,79 @@ def api_save_campaign(campaign_id: str, body: VersionIn):
 
 
 @api.post("/campaigns/{campaign_id}/customers")
-def api_move_customer(campaign_id: str, body: CustomerMove):
+def api_move_customer(campaign_id: str, body: CustomerMove, owner: str = Depends(owner_of)):
     with connect() as conn:
-        if not db.set_customer_campaign(conn, body.customer_id, campaign_id):
-            raise HTTPException(404, "Campaign or customer not found")
+        _own_campaign(conn, campaign_id, owner)
+        _own_customer(conn, body.customer_id, owner)
+        db.set_customer_campaign(conn, body.customer_id, campaign_id)
     return {"customer_id": body.customer_id, "campaign_id": campaign_id}
 
 
+# ---------- customers (D53) ----------
+
+@api.get("/customers")
+def api_customers(owner: str = Depends(owner_of)):
+    with connect() as conn:
+        return {"customers": db.list_customers_of(conn, owner),
+                "campaigns": [{"id": c["id"], "name": c["name"]} for c in db.list_campaigns(conn, owner)],
+                "limits": {"csv_rows": cust.CSV_MAX_ROWS, "languages": list(cust.LANGUAGES)}}
 
 
-# ---------- Talk: browser calls on Pipecat Cloud (D51) ----------
+@api.post("/customers", status_code=201)
+def api_add_customer(body: CustomerIn, owner: str = Depends(owner_of)):
+    try:
+        data = cust.validate_customer(body.model_dump(exclude={"campaign_id"}))
+    except cust.CustomerError as e:
+        raise problems(e)
+    with connect() as conn:
+        _own_campaign(conn, body.campaign_id, owner)
+        cid = db.add_customer(conn, {**data, "campaign_id": body.campaign_id})
+        return db.get_customer(conn, cid)
+
+
+@api.post("/customers/import", status_code=201)
+def api_import_customers(body: CustomerImport, owner: str = Depends(owner_of)):
+    """All or nothing: one bad row and nothing is added, with every problem listed."""
+    rows, errors = cust.parse_csv(body.csv)
+    if errors:
+        raise HTTPException(400, {"code": "invalid", "problems": errors[:50]})
+    with connect() as conn:
+        _own_campaign(conn, body.campaign_id, owner)
+        ids = [db.add_customer(conn, {**r, "campaign_id": body.campaign_id}) for r in rows]
+    return {"added": len(ids), "without_consent": sum(1 for r in rows if not r["consented"])}
+
+
+@api.patch("/customers/{customer_id}")
+def api_update_customer(customer_id: str, body: CustomerPatch, owner: str = Depends(owner_of)):
+    changes = body.model_dump(exclude_unset=True)
+    campaign = changes.pop("campaign_id", None)
+    try:
+        data = cust.validate_customer(changes, partial=True)
+    except cust.CustomerError as e:
+        raise problems(e)
+    with connect() as conn:
+        _own_customer(conn, customer_id, owner)
+        if campaign is not None:
+            _own_campaign(conn, campaign, owner)
+            data["campaign_id"] = campaign
+        if data:
+            db.update_customer(conn, customer_id, data)
+        return db.get_customer(conn, customer_id)
+
+
+# ---------- Talk: browser calls (D51; local bot D53) ----------
 
 @api.get("/talk")
-def api_talk():
+def api_talk(owner: str = Depends(owner_of)):
     with connect() as conn:
-        customers = talk.callable_customers(db.list_customers(conn))
-    return {"configured": talk.configured(), "customers": customers}
+        customers = talk.callable_customers(db.list_customers_of(conn, owner))
+    return {"configured": talk.mode() != "off", "mode": talk.mode(), "customers": customers}
 
 
 @api.post("/talk/start")
-def api_talk_start(body: TalkIn):
+def api_talk_start(body: TalkIn, owner: str = Depends(owner_of)):
     with connect() as conn:
-        customer = db.get_customer(conn, body.customer_id)
-    if customer is None:
-        raise HTTPException(404, "Customer not found")
+        customer = _own_customer(conn, body.customer_id, owner)
     if not customer.get("consented"):
         raise HTTPException(400, {"code": "not_consented",
                                   "message": f"{customer['name']} hasn't agreed to be called."})

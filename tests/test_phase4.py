@@ -17,6 +17,13 @@ def signed_in_client():
     return TestClient(app)
 
 
+def give_to_test_user():
+    """The sample data has no owner until assigned, like real data before D53 (db.assign_owner)."""
+    from db.database import assign_unowned, connect
+    with connect() as conn:
+        assign_unowned(conn, "owner@example.com")
+
+
 @pytest.fixture()
 def demo(tmp_path, monkeypatch):
     db = tmp_path / "demo.db"
@@ -24,6 +31,7 @@ def demo(tmp_path, monkeypatch):
     from db import demo as demo_mod
     demo_mod.build(db)
     demo_mod.check_quotes(db)
+    give_to_test_user()
     yield signed_in_client()
     from web.app import app
     app.dependency_overrides.clear()
@@ -32,6 +40,7 @@ def demo(tmp_path, monkeypatch):
 @pytest.fixture()
 def empty(tmp_path, monkeypatch):
     monkeypatch.setenv("FEEDBACK_DB", str(tmp_path / "empty.db"))
+    give_to_test_user()
     yield signed_in_client()
     from web.app import app
     app.dependency_overrides.clear()
