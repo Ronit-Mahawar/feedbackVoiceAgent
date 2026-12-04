@@ -131,6 +131,9 @@ function CampaignEditor({ data, notice, setNotice }: {
                   <TableCell className="text-right text-muted-foreground">{c.id}</TableCell></TableRow>
               ))}</TableBody></Table>
             ) : <Empty>No customers yet.</Empty>}
+            <Link className="mt-3 inline-block text-sm text-brand hover:underline" to={`/customers?campaign=${data.campaign_id}`}>
+              Add customers to this campaign
+            </Link>
             {data.others.length > 0 && (
               <div className="mt-4 flex items-center gap-2">
                 <Select value={mover} onValueChange={setMover}>

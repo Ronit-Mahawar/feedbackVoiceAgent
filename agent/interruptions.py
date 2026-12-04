@@ -1,9 +1,14 @@
-"""When the customer may cut the agent off (decision.md D38, D40).
+"""When the customer may cut the agent off (decision.md D38, D40, D58).
 
 While the agent is talking, a turn starts (and the agent stops) when the customer's words,
 from partial transcripts as they speak:
 - contain a stop word or phrase ("ruko", "wait", "ek minute"), even on its own, or
-- contain at least `min_words` words that aren't backchannels.
+- contain at least `min_words` words that aren't backchannels, or
+- (D58) the customer has kept talking for `voice_secs` (VAD), even before any words are
+  recognised. Sarvam's partials come slowly, so waiting for 3 words left the agent talking
+  0.7-1.7 s over the customer in the 4 Dec demos, and a short "Aur..." never stopped it.
+  A noise that lasts that long and has no words makes an empty turn, and the agent carries
+  on where it left off (EmptyUserTurnConfig in bot.py).
 
 Backchannels ("haan", "accha", "okay", "hmm") never count, so "haan haan accha theek hai"
 lets the agent carry on. When the agent is quiet, any single word starts a turn, as before.
@@ -12,10 +17,12 @@ Sarvam's partial transcripts are in Devanagari even in translit mode, and only t
 is romanized, so every list has both scripts. English words come through in Devanagari
 too ("wait" -> "वेट").
 """
+import asyncio
 import re
 
 from loguru import logger
-from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
+from pipecat.frames.frames import (InterimTranscriptionFrame, TranscriptionFrame, VADUserStartedSpeakingFrame,
+                                   VADUserStoppedSpeakingFrame)
 from pipecat.turns.user_start import MinWordsUserTurnStartStrategy
 
 # Single words that mean "stop talking". Words match exactly; "ruk"/"रुक" is listed because
@@ -66,9 +73,58 @@ def content_words(words: list[str]) -> list[str]:
 
 
 class StopWordsUserTurnStartStrategy(MinWordsUserTurnStartStrategy):
-    """MinWords, plus stop words that interrupt on their own and backchannels that never count."""
+    """MinWords, plus stop words that interrupt on their own, backchannels that never count,
+    and `voice_secs` of continuous speech that interrupts with no words yet (None: off).
+
+    Once `close()` is called (the agent is saying goodbye and the call is ending), nothing
+    the customer says starts a turn, so the goodbye is always spoken in full (D43).
+    """
+
+    closing = False
+
+    def __init__(self, *, voice_secs: float | None = None, **kwargs):
+        super().__init__(**kwargs)
+        self._voice_secs = voice_secs
+        self._voice_task: asyncio.Task | None = None
+
+    def close(self):
+        self.closing = True
+
+    async def process_frame(self, frame):
+        await super().process_frame(frame)
+        if isinstance(frame, VADUserStartedSpeakingFrame):
+            await self._stop_voice_timer()
+            if self._voice_secs and self._bot_speaking and not self.closing:
+                # VAD already heard frame.start_secs of speech before it said so
+                wait = max(0.0, self._voice_secs - frame.start_secs)
+                self._voice_task = self.create_task(self._voice_timer(wait), "voice_timer")
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            await self._stop_voice_timer()
+
+    async def _voice_timer(self, wait: float):
+        await asyncio.sleep(wait)
+        self._voice_task = None
+        if self._bot_speaking and not self.closing:
+            logger.debug(f"{self} customer has talked for {self._voice_secs:.1f} s over the agent, interrupting")
+            await self.report_user_turn_started()
+
+    async def _stop_voice_timer(self):
+        if self._voice_task:
+            task, self._voice_task = self._voice_task, None
+            await self.cancel_task(task)
+
+    async def handle_user_turn_started(self):
+        await self._stop_voice_timer()
+        await super().handle_user_turn_started()
+
+    async def cleanup(self):
+        await self._stop_voice_timer()
+        await super().cleanup()
 
     async def _handle_transcription(self, frame: TranscriptionFrame | InterimTranscriptionFrame):
+        if self.closing:
+            logger.debug(f"{self} goodbye in progress, not interrupting: {frame.text!r}")
+            return await self.trigger_reset_aggregation()
         if not self._bot_speaking:
             return await super()._handle_transcription(frame)  # agent quiet: one word is enough
         words = words_of(frame.text)

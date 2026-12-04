@@ -1,0 +1,14 @@
+# Pipecat Cloud deployment (decision.md D45). Fill in your image name, then:
+#   pipecat cloud secrets set feedback-agent-secrets --file .env.production
+#   pipecat cloud deploy
+agent_name = "feedback-agent"
+image = "YOUR_DOCKER_USER/feedback-agent:0.1"
+secret_set = "feedback-agent-secrets"
+# 0.5 vCPU / 1 GB. Silero VAD, Smart Turn and RNNoise run on the CPU; move to agent-2x if
+# turn-taking lags under load.
+agent_profile = "agent-1x"
+# Matches the bot's own hard limit (HARD_LIMIT_SECS = 360 in agent/bot.py) with headroom.
+max_session_duration = 600
+
+[scaling]
+min_agents = 0   # 1 keeps a warm agent (faster first answer) but costs money while idle

@@ -1,0 +1,17 @@
+# What `gcloud builds submit` must never upload (D46). Without this file gcloud falls back
+# to .gitignore; being explicit keeps secrets and local data out even if that changes.
+.gcloudignore
+.git
+.gitignore
+.env
+.env.*
+.venv
+**/__pycache__
+calls/
+data/*.db
+data/*.db-*
+spike/
+evals/results/
+node_modules/
+apps/
+.claude/

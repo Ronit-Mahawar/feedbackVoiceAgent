@@ -3,7 +3,7 @@ import { Link, useParams } from 'react-router'
 import { Empty, Panel, Quote, SectionTitle, SentimentChip, SeverityMark } from '@/components/bits'
 import { duration, label, plural } from '@/lib/format'
 import { AccessProblem, Loading } from '@/components/layout'
-import { ResolveButton } from '@/pages/escalations'
+import { TicketStatus } from '@/components/ticket-status'
 import { Badge } from '@/components/ui/badge'
 import { useApiQuery } from '@/lib/api'
 import type { CallDetail } from '@/lib/types'
@@ -118,7 +118,7 @@ export function CallPage() {
                   <span><strong>{e.ticket}</strong><div className="text-xs text-muted-foreground">{e.source === 'post_call' ? 'post-call' : 'live'}</div></span>
                   <SeverityMark level={e.severity} />
                   <span>{e.issue}</span>
-                  {e.status === 'open' ? <ResolveButton ticket={e.ticket} /> : <span className="text-muted-foreground">{label(e.status)}</span>}
+                  <TicketStatus t={e} />
                 </div>
               ))}
             </div>

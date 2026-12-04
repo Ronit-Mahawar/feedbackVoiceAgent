@@ -1,0 +1,25 @@
+# Dashboard API image for Google Cloud Run (decision.md D45, D46).
+# Only the Clerk-protected /api routes (web/public.py); the localhost-only pages in
+# web/app.py are never served from here (D28). Only the `api` dependency group is
+# installed (FastAPI, uvicorn, PyJWT, psycopg...), not the bot's Pipecat/speech stack, so
+# the image is small and cold starts are short.
+# Runtime env: DATABASE_URL, CLERK_JWKS_URL, ALLOWED_EMAILS, DASHBOARD_ORIGINS. Cloud Run sets PORT.
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:0.9.7 /uv /bin/uv
+WORKDIR /srv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PATH="/srv/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=uv.lock,target=uv.lock \
+    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    uv sync --locked --no-install-project --only-group api
+
+COPY ./web web
+COPY ./db db
+COPY ./campaigns.py ./customers.py ./
+COPY ./data/customers.json data/customers.json
+
+RUN useradd --create-home api
+USER api
+EXPOSE 8080
+CMD ["sh", "-c", "exec uvicorn web.public:app --host 0.0.0.0 --port ${PORT:-8080} --proxy-headers --forwarded-allow-ips='*'"]

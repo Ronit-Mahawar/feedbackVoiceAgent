@@ -7,7 +7,7 @@ Post-call check (D37): extraction lists the escalation triggers the customer's w
 matched. Any matched trigger the agent didn't escalate live gets a `post_call` ticket.
 
 Usage:
-    uv run python -m extraction.ingest                 # every call dir not yet extracted
+    uv run python -m extraction.ingest                 # every call not yet extracted (files or database)
     uv run python -m extraction.ingest calls/<id>      # one call
     uv run python -m extraction.ingest --no-extract    # store calls only (no API key needed)
 """
@@ -73,6 +73,9 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
     turns = normalize(raw["messages"])
     state = raw.get("state", {})
     call_id = raw["call_id"]
+    lat_path = call_dir / "latency.jsonl"
+    latency = ([json.loads(line) for line in lat_path.read_text().splitlines() if line.strip()]
+               if lat_path.exists() else None)
 
     with connect() as conn:
         customer = get_customer(conn, raw["customer_id"])
@@ -84,6 +87,7 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
             "duration_s": raw.get("duration_s"), "outcome": state.get("outcome"),
             "callback_time": state.get("callback_time"), "turns": turns,
             "campaign_id": cv["campaign_id"], "campaign_version": cv["version"],
+            "latency": latency,
         })
         save_escalations(conn, call_id, state.get("escalations", []))
 
@@ -95,6 +99,31 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
         if not do_extract:
             return {"call_id": call_id, "status": "pending"}
 
+    return _extract(call_id, turns, customer, cv, state.get("escalations", []), extractor)
+
+
+def reextract_from_db(call_id: str, extractor: Callable | None = None) -> dict:
+    """Retry extraction for a call that is already stored, using what the database holds.
+
+    On Pipecat Cloud the call's files are deleted with the session (D45), so a failed
+    extraction can only be retried from the database (D47).
+    """
+    with connect() as conn:
+        row = conn.execute("SELECT customer_id, campaign_id, campaign_version, turns FROM calls "
+                           "WHERE id = ?", (call_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"{call_id}: not in the database")
+        customer = get_customer(conn, row["customer_id"])
+        cv = ((get_campaign_version(conn, row["campaign_id"], row["campaign_version"])
+               if row["campaign_id"] else None)
+              or call_campaign(conn, {}, customer))
+        live = [dict(r) for r in conn.execute(
+            "SELECT ticket, trigger FROM escalations WHERE call_id = ? AND source = 'live'", (call_id,))]
+    return _extract(call_id, json.loads(row["turns"]), customer, cv, live, extractor)
+
+
+def _extract(call_id: str, turns: list[dict], customer: dict, cv: dict, live: list[dict],
+             extractor: Callable | None) -> dict:
     # Model call happens outside the DB transaction - don't hold a write lock for ~10 s.
     try:
         if extractor is None:
@@ -115,7 +144,7 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
             set_extraction_status(conn, call_id, "failed", f"{type(e).__name__}: {e}"[:500])
         return {"call_id": call_id, "status": "failed", "error": str(e)}
 
-    missed = missed_escalations(call_id, data.get("triggers_hit", []), state.get("escalations", []), cv)
+    missed = missed_escalations(call_id, data.get("triggers_hit", []), live, cv)
     with connect() as conn:
         save_feedback(conn, call_id, data, MODEL, dropped)
         save_escalations(conn, call_id, missed, source="post_call")
@@ -140,12 +169,21 @@ def main():
             done = {r[0] for r in conn.execute(
                 "SELECT id FROM calls WHERE extraction_status IN ('done', 'skipped')")}
         dirs = [d for d in dirs if d.name not in done]
-    if not dirs:
+    # Stored calls still waiting for extraction whose files aren't here, e.g. calls made on
+    # Pipecat Cloud (D47): retry them from the database.
+    db_only = []
+    if not args.calls and not args.no_extract:
+        with connect() as conn:
+            have = {d.name for d in dirs}
+            db_only = [c for c in calls_needing_extraction(conn) if c not in have]
+    if not dirs and not db_only:
         print("Nothing to ingest.")
         return
     for d in dirs:
         result = ingest_call(d, do_extract=not args.no_extract)
         print(json.dumps(result, ensure_ascii=False))
+    for call_id in db_only:
+        print(json.dumps(reextract_from_db(call_id), ensure_ascii=False))
     with connect() as conn:
         left = calls_needing_extraction(conn)
     if left:

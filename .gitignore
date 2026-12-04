@@ -14,3 +14,10 @@ apps/site/out/
 .env.local
 *.tsbuildinfo
 next-env.d.ts
+
+# Firebase CLI (deploy/firebase.sh)
+.firebase/
+firebase-debug.log
+
+# Personal notes, kept off the public repo
+interview-prep.md

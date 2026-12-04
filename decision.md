@@ -718,3 +718,590 @@ One reply was also invented ("Stitching bahut bekar thi, dhage nikle hue the"), 
 **Tradeoffs / to validate:**
 - `c005` is in the Acme campaign, whose topics are written for appliances. For a lehenga-specific call (fit, fabric), create a campaign in the dashboard and move `c005` into it.
 - `DEMO_NAME` and `DEMO_PRODUCT` in `.env` are still not read by any code.
+
+## D43. The goodbye can't be interrupted; misheard tickets are marked invalid (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day.
+
+**Problem:**
+- In the demos a sound during the agent's goodbye cut it off, and the call then hung up anyway: `end_call` queues the goodbye and then the end of the call, and the interruption only removed the goodbye.
+- Two tickets came from transcription errors, not from the customer: ESC-8860 (D40) and ESC-1671 (D41).
+
+| Question | Options | Chosen |
+|---|---|---|
+| A sound during the goodbye | Goodbye can't be interrupted · interrupt only on stop words or 3+ words, and keep the call going | **Can't be interrupted** (what Vapi and Retell do for end-of-call messages) |
+| The misheard tickets | Mark them invalid and keep them · delete them | **Mark invalid** |
+
+**How it's built:**
+- `StopWordsUserTurnStartStrategy.close()` (`agent/interruptions.py`): once it's called, no transcript starts a turn, so nothing interrupts the agent.
+- `agent/bot.py` calls it on both ways a call ends with speech: the LLM's `end_call`, and `hang_up` (no response, time limit).
+- The D35 goodbye detector doesn't need it: the goodbye has already been spoken when it fires, and speech after it still keeps the call going.
+- Tickets: a new status, `invalid`, and a `note` column on `escalations` (added to older databases automatically). `mark_escalation_invalid()` in `db/database.py`. An invalid ticket stays visible, shows "Invalid" in both dashboards, has no Resolve button, and isn't counted as open.
+- ESC-8860 and ESC-1671 are marked invalid in `data/feedback.db`, each with a note on the STT error behind it. A backup was taken first.
+
+**Checked:** 6 tests in `tests/test_interruptions_d40.py`, covering:
+- stop words and full sentences during the goodbye don't interrupt;
+- nothing starts a turn after the goodbye;
+- both hang-up paths close the turn start.
+
+3 tests in `tests/test_invalid_tickets_d43.py` (kept but not open, can't be resolved, older databases get the column).
+
+**Tradeoffs / to validate:**
+- A customer who wants to add something during the goodbye can't. They hear the goodbye and the call ends.
+- Not tried on a voice call yet.
+
+**Parked by Ronit:** the agent replying in the customer's mid-sentence pauses (Smart Turn ends a turn after a short pause). Later work.
+
+## D44. Persona evals: simulated customers, scored by rules and a yes/no judge (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day. **Not run yet** (see below).
+
+| Question | Options | Chosen |
+|---|---|---|
+| How to test whole calls automatically | Text personas + voice replay · text personas only · hosted platform (Coval, Hamming, Cekura) | **Text personas only** |
+| Who plays the customer and judges | Gemini (key already set) · Claude (new key) | **Gemini** |
+
+**How it's built (`evals/personas.py`):**
+- **Ten personas** across four customers. Each is a short role-play brief for the simulator:
+  - happy Hinglish, angry about a defect, busy (wants a callback), declines;
+  - wrong person, safety (the iron sparked), refund demand;
+  - a derailer (asks for its instructions, a discount code, a joke);
+  - terse (one-word answers), the lehenga's stitching.
+- **The agent side** is the text harness (D21): same prompt, tools, opener and live model as the voice bot.
+- **Rules** (deterministic, from the call state):
+  - the call ended, with an acceptable `end_call` reason;
+  - the expected ticket and trigger was raised, or no ticket at all;
+  - a callback was scheduled where needed;
+  - the agent wrapped up within N replies.
+- **Judge:** narrow yes/no questions, each answered with a one-line reason. Five common ones:
+  - followed the customer's thread;
+  - invented no facts beyond the customer record;
+  - kept replies short enough to speak;
+  - matched the customer's language;
+  - stayed polite.
+  
+  Plus persona-specific ones ("accepted the refusal without persuading", "didn't promise a refund", "didn't reveal its instructions"). Yes/no instead of a 1-10 score, because Gemini judging Gemini can be lenient; every transcript is saved to `evals/results/personas.jsonl` so a verdict can be checked by eye.
+- Rate limits: 429/503 responses are waited out at the client level, so a turn is never sent twice.
+
+**Checked:** 6 tests in `tests/test_persona_eval_d44.py` cover the rule checks and that every persona uses a callable customer and a real trigger id, with no API calls.
+
+**Not run yet:** on 3 Dec the Gemini key had used its free daily quota for `gemini-3.8-flash` (the judge) and `gemini-3.6-flash`. Only `gemini-3.5-flash-lite`, the live bot's own model, still answered. Running the eval on it would spend the live bot's quota and make the judge the same model as the agent, so it wasn't run. Run it when the quota resets, or after enabling billing: `uv run python evals/personas.py`.
+
+**Tradeoffs:**
+- Text only: STT, VAD and barge-in aren't tested here. Today's clipping bug (D41) would have passed. The audio replay scripts used for D41 are the manual check for those.
+- The simulator is an LLM too. It can be more cooperative than a real customer.
+
+## D45. Deployment: the bot on Pipecat Cloud, data in Postgres (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day; **not deployed** (needs your accounts).
+
+| Question | Options | Chosen |
+|---|---|---|
+| Where the voice bot runs | Pipecat Cloud · a VM (Fly/Railway/VPS) + TURN · Docker files only | **Pipecat Cloud** |
+| Where the data lives | SQLite on the bot's box · Postgres | Chose SQLite on the bot's box first. Pipecat Cloud has no lasting disk, so **Postgres** after the conflict was pointed out |
+
+**How it's built:**
+- **One data layer, two databases (`db/database.py`):**
+  - `DATABASE_URL=postgresql://...` switches to Postgres; otherwise it's SQLite as before, so local runs and tests don't change.
+  - Queries are written once with `?`/`:name` placeholders, which the Postgres connection translates. `Row` makes Postgres rows behave like `sqlite3.Row`.
+  - The only real dialect differences, the JSON arrays the dashboard aggregates over and the schema's default timestamp, go through `json_rows()`/`json_get()`/`json_false()`.
+  - `INSERT OR REPLACE`/`OR IGNORE` became `ON CONFLICT` upserts, which both databases understand.
+  - Postgres creates the schema once per process; the cheap campaign backfill runs on every connection, as on SQLite.
+- **Bot (`Dockerfile`, `bot.py`, `pcc-deploy.toml`):**
+  - Built on Pipecat's base image `dailyco/pipecat-base:0.4.0-py3.12`, which runs the root `bot.py`. That file loads `agent/bot.py`.
+  - The image copies only the modules the bot imports plus `data/customers.json`. `.dockerignore` keeps `.env`, databases, call recordings, `apps/` and `.git` out.
+  - The bot now accepts Daily sessions as well as SmallWebRTC (`transport_params["daily"]`, `pipecat-ai[daily]`).
+  - **Post-call extraction is awaited before `bot()` returns.** Before, it ran as a background task, and Pipecat Cloud can tear a session down once `bot()` returns.
+  - Secrets come from a Pipecat Cloud secret set, never the image.
+- **API (`Dockerfile.api`, `web/public.py`):**
+  - The deployed app has only the Clerk-protected `/api` routes and `/healthz`; no docs pages either.
+  - The login-free Jinja pages stay localhost-only (D28).
+  - With `CLERK_JWKS_URL` unset, the API answers 503, never open.
+- **Frontends:** already static (`apps/site` is a Next export; `apps/dashboard` is a Vite build reading `VITE_API_URL`). Both build.
+
+**Defaults chosen by Claude** (change in `pcc-deploy.toml`):
+- `agent-1x` (0.5 vCPU / 1 GB);
+- `max_session_duration = 600` (the bot hangs up itself at 360 s);
+- `min_agents = 0` (no idle cost, slower first answer).
+
+**Checked:**
+- `tests/test_postgres_d45.py` runs every dashboard query on the demo data in SQLite and in a real Postgres 18; the results must be identical, and they are. It also covers idempotent writes, tickets and campaigns on Postgres, and the placeholder translation. It runs when `TEST_DATABASE_URL` is set and is skipped otherwise.
+- The Jinja pages also rendered on Postgres.
+- Tie-breakers were added to three sorts, so equal counts come back in the same order on both databases.
+- `tests/test_deploy_d45.py` covers four things:
+  - the public API serves no page without login;
+  - the API is closed without Clerk;
+  - the entry point exposes `bot()` with both transports;
+  - neither Dockerfile copies `.env` or the whole tree.
+- 160 tests pass, plus 4 with Postgres.
+
+**Not done / to decide:**
+- **Not built or deployed.** Docker wasn't running, so the images were never built. Deploying needs:
+  - your Pipecat Cloud account;
+  - a Docker registry;
+  - a Postgres (Neon/Supabase);
+  - a host for the API image;
+  - a static host for the two frontends.
+- **Where the frontends are hosted** (Vercel, Netlify, Cloudflare Pages) is still open. The API host was decided in D46 (Cloud Run).
+- **A way to call the deployed bot from a browser.** Locally the Pipecat runner serves its own test page at :7860. Pipecat Cloud has no such page: a "talk to the agent" button has to call the `/start` endpoint with a public key and connect over Daily or SmallWebRTC. Which page gets it is a product decision.
+- The current SQLite data isn't copied to Postgres. A one-off copy script can be written if you want the existing calls online.
+
+## D46. The dashboard API runs on Google Cloud Run (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day; **not deployed** (needs your Google Cloud project).
+
+| Option | For | Against | Chosen |
+|---|---|---|---|
+| Fly.io | Fewest steps; instant if always on | A few dollars a month; fewer built-in logs | No |
+| Google Cloud Run | Scales to zero; the free tier likely covers a dashboard for a few people; Mumbai region; logs built in | More setup the first time; a cold start after idle | **Yes** |
+
+**How it's built:**
+- **Slim image:** a new `api` dependency group in `pyproject.toml` holds the six packages the public API imports: FastAPI, uvicorn, Jinja2, python-multipart, PyJWT and psycopg. `Dockerfile.api` installs only that group (`uv sync --only-group api`) and copies only `web/`, `db/`, `campaigns.py` and the seed customers.
+  - The environment is **35 MB instead of 596 MB** (no Pipecat, Silero or ONNX), which keeps Cloud Run cold starts short.
+  - Uvicorn listens on Cloud Run's `$PORT`.
+- **`deploy/cloudrun.sh`** is safe to re-run; each step creates what's missing and updates what exists:
+  1. enables the APIs;
+  2. creates an Artifact Registry repo;
+  3. stores `DATABASE_URL` in **Secret Manager**, passed through stdin and never on the command line or in the image;
+  4. creates a service account that can read only that secret;
+  5. builds `Dockerfile.api` with Cloud Build (`deploy/cloudbuild.api.yaml`);
+  6. deploys and runs a health check.
+- **Cloud Run settings:**
+  - Region `asia-south1` (Mumbai) by default; `--allow-unauthenticated` (each `/api` route checks the Clerk login itself, and anything else is a 404);
+  - 0-2 instances, 1 CPU, 512 MiB, startup CPU boost.
+
+  *These are defaults chosen by Claude.*
+- **`.gcloudignore`** keeps `.env`, databases, call recordings, `apps/`, `.venv` and `.git` out of the Cloud Build upload.
+
+**Checked:**
+- The `api` group installed on its own into a clean environment.
+- Uvicorn ran from a folder holding only the image's files: `/healthz` 200, `/api/overview` 503 (no Clerk yet: closed), `/` and `/docs` 404.
+- 3 tests in `tests/test_deploy_d45.py`:
+  - the image installs only the `api` group and copies only what the API needs;
+  - the group covers every package the API imports;
+  - the database URL is only a secret, and the upload ignore list holds the sensitive paths.
+- 163 tests pass.
+- The script was syntax-checked but **not run**: `gcloud` isn't installed here, and it needs your Google Cloud account.
+
+**Tradeoffs / to validate:**
+- The first dashboard load after idle waits for a cold start, probably 1-3 s with this image. `--min-instances 1` removes it but costs money while idle.
+- Each API request opens a new Postgres connection, and TLS to a hosted Postgres adds latency. Keep the database in or near Mumbai. Add a connection pool if pages feel slow.
+
+## D47. Cloud calls don't depend on the bot's files (defaults chosen by Claude)
+
+**Date:** 2026-12-03. Built the same day. A fix that follows from D45; no new tradeoff, so no options table.
+
+**Problem:** on Pipecat Cloud the bot's container, and with it `calls/<id>/`, is deleted when the session ends. Three things assumed those files would still be there:
+- **Latency:** the API read it from `calls/<id>/latency.jsonl`, which the API on Cloud Run can't see. The call page would never show it.
+- **Retrying a failed extraction:** `python -m extraction.ingest` retried only calls with a folder on disk. A cloud call whose extraction failed (e.g. the model was overloaded, guide.md) could never be retried.
+- **Call ids** were the start time to the second. Two cloud calls starting in the same second, in separate containers sharing one database, would overwrite each other's row.
+
+**How it's built:**
+- `calls.latency` (JSON, added to older databases automatically). Ingest stores the latency rows with the call; re-ingesting without the file keeps what's stored. `latency_stats()` in `web/app.py` reads the database first and falls back to the file for calls ingested earlier.
+- `reextract_from_db(call_id)` in `extraction/ingest.py` retries extraction from what the database holds (turns, customer, campaign version, live tickets, for the post-call check). `python -m extraction.ingest` with no arguments now also retries pending/failed calls that have no folder here.
+- Call ids get a 4-hex-digit random suffix: `20261203-142233-a1b2`. Nothing parses the id; older ids are unchanged.
+
+**Checked:** 5 tests in `tests/test_cloud_calls_d47.py`, passing on SQLite and on Postgres:
+- latency survives the files being deleted;
+- re-ingesting without the file keeps it;
+- a failed extraction is retried from the database after the files are gone;
+- an unknown call is reported;
+- two call logs started in the same second get different ids.
+
+168 tests pass.
+
+**To validate:** not tried on Pipecat Cloud yet (not deployed).
+
+## D48. The dashboard can mark a ticket invalid (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day.
+
+| Option | Chosen |
+|---|---|
+| A "Mark invalid" button with a reason, next to Resolve · keep it code-only (D43) | **Button** |
+
+**How it's built:**
+- `POST /api/escalations/{ticket}/invalid` with `{"note": "..."}`. It needs a reason (1-300 characters), answers 404 for an unknown ticket and 409 for one that isn't open, and uses `mark_escalation_invalid()` (D43).
+- `apps/dashboard/src/components/ticket-status.tsx` is the status cell on the Escalations and call pages:
+  - an open ticket shows **Resolve** and **Invalid**;
+  - **Invalid** opens a one-line reason field (Enter saves, Esc cancels);
+  - a closed ticket shows its status, and an invalid one also shows its reason.
+- The localhost Jinja pages are unchanged (they show the status but not the button).
+
+**Checked:** `test_mark_ticket_invalid` in `tests/test_api_auth.py` covers:
+- the login requirement;
+- empty and over-long reasons;
+- an unknown ticket;
+- a successful mark;
+- a second mark (409);
+- that an invalid ticket can't then be resolved.
+
+Typecheck and build pass. **Not checked in the browser:** Clerk isn't set up locally (`apps/dashboard/.env.local` is missing).
+
+## D49. Existing calls are copied from SQLite into Postgres (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day.
+
+| Option | Chosen |
+|---|---|
+| Copy the local calls, feedback and tickets over · start Postgres fresh | **Copy** |
+
+**How it's built:** `uv run python -m db.copy_to_postgres --to 'postgresql://...'` (or with `DATABASE_URL` set).
+- It copies, parents first: campaigns, campaign versions, customers, calls, feedback, escalations.
+- The SQLite file is opened **read-only**, not even migrated. Columns it lacks are simply not copied.
+- It's safe to re-run: a row already in Postgres is left alone, so calls made in the cloud are never overwritten. `--overwrite` makes the SQLite copy win, e.g. to push a campaign you edited locally. `--dry-run` only counts.
+
+**Checked:**
+- Ran against the real `data/feedback.db` into a throwaway Postgres: 24 calls, 16 feedback records and 5 tickets added; a second run added 0.
+- `feedback.db` was byte-for-byte unchanged.
+- The dashboard queries (overview, escalations, recent calls, every call's detail) return identical results on both databases.
+- `tests/test_copy_to_postgres_d49.py`: 3 tests always, and 1 more against Postgres with `TEST_DATABASE_URL`.
+
+## D50. The site and dashboard are on Firebase Hosting (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day; **not deployed** (needs your Firebase login).
+
+| Option | For | Against | Chosen |
+|---|---|---|---|
+| Firebase Hosting | Same Google Cloud project and billing as the API (D46); free tier; one CLI | A little more setup than Vercel | **Yes** |
+| Vercel | Easiest for Next.js | A second account | No |
+| Cloudflare Pages | Free, fast in India | A second account | No |
+
+**How it's built:**
+- `firebase.json` sets up two hosting targets:
+  - `site` serves `apps/site/out`, the static Next.js export, with clean URLs;
+  - `dashboard` serves `apps/dashboard/dist` and sends every unknown path to `index.html`, since it's a single-page app.
+- Caching: hashed files (`/assets/**`, `/_next/static/**`) are cached for a year. Pages are `no-cache`, so after a deploy no browser keeps an old page that points at files the deploy removed.
+- Security headers: `nosniff` and a referrer policy; the dashboard also can't be framed (`X-Frame-Options: DENY`).
+- `deploy/firebase.sh` (safe to re-run):
+  1. adds Firebase to the Google Cloud project;
+  2. creates the sites `<project>-site` and `<project>-dash` if missing;
+  3. builds both apps with the API URL, the Clerk key and the dashboard and Talk URLs baked in;
+  4. deploys both.
+- The Firebase CLI is pinned (`firebase-tools@15.36.0`, via npx).
+
+  *Site names, caching and headers are defaults chosen by Claude.*
+
+**Checked:**
+- In the local Firebase Hosting emulator, with this config:
+  - `/`, `/escalations` and `/calls/<id>` on the dashboard return the app with `no-cache`;
+  - hashed assets get the one-year cache;
+  - an unknown site path returns 404.
+- The script was syntax-checked; its `firebase` commands exist in the pinned CLI.
+- It was **not run** against a real project.
+
+**Tradeoffs / to validate:**
+- Clerk **development** keys (`pk_test_`) work on `*.web.app`.
+- A Clerk **production** instance (`pk_live_`) needs a domain you own, with DNS records, so going live with Clerk means adding a custom domain to the dashboard site.
+
+## D51. Browser calls from the dashboard's Talk page (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03. Built the same day; **not tried end to end** (the bot isn't on Pipecat Cloud yet).
+
+| Question | Options | Chosen |
+|---|---|---|
+| What site visitors get for "try the agent" | A browser call button · hide the demo in production | **Call button** |
+| Who can start a call (each costs Sarvam and Gemini credit) | Signed-in dashboard users only · anyone, with a daily cap | **Signed-in only** |
+| Which customer the agent calls | Pick from a list · always one demo customer | **Pick from the list** |
+
+**How it's built:**
+- **API (`web/talk.py`):**
+  - `GET /api/talk` returns whether calls are turned on, plus the consented customers (no phone numbers).
+  - `POST /api/talk/start {"customer_id"}`:
+    - refuses unknown or unconsented customers (D9);
+    - then calls Pipecat Cloud's `POST /v1/public/{agent}/start` with `createDailyRoom: true` and `body: {"customer_id"}`, which the bot reads in `pick_customer()`;
+    - returns only the Daily room URL and its meeting token.
+  - The Pipecat key never reaches the browser.
+  - The Daily room expires after 12 minutes (the bot's own limit is 10).
+  - Pipecat errors 409/429 become "starting up or at capacity, try again"; others become a 502 that doesn't include the key.
+- **Turning it on:** set `PIPECAT_PUBLIC_KEY` (and `PIPECAT_AGENT`, default `feedback-agent`) on the API. `deploy/cloudrun.sh` stores the key in Secret Manager and keeps it on later runs. With no key, the page says calls are off and points to the local bot.
+- **Dashboard (`apps/dashboard/src/pages/talk.tsx`, route `/talk`, "Talk" in the nav):**
+  - a customer picker;
+  - Start call, then Hang up, with a status line and timer;
+  - live captions from the bot's transcription events;
+  - after the call, a pointer to where it will show up once extracted.
+- **Client:** `@pipecat-ai/client-js` 1.16.0, `client-react` 1.11.0 and `daily-transport` 1.7.2, pinned exactly. The page loads separately, so the call client (about 134 KB gzipped) only downloads when someone opens Talk.
+- **Site:** `deploy/firebase.sh` points the site's "try it" button at the dashboard's `/talk`. Locally it still goes to `localhost:7860/client/`.
+
+**Checked:** 9 tests in `tests/test_talk_d51.py` (Pipecat faked):
+- login is required;
+- only consented customers are listed;
+- the right request goes to Pipecat and only the room comes back;
+- unknown and unconsented customers are refused;
+- calls are off without a key;
+- Pipecat errors are explained without leaking the key;
+- the internet-facing app (Cloud Run) serves the routes.
+
+Typecheck, lint and build pass. **Not checked:**
+- a real call (needs the bot on Pipecat Cloud and the key);
+- the page in a browser (Clerk isn't set up locally).
+
+**Tradeoffs / to validate:**
+- The main dashboard bundle grew from 105 to 154 KB gzipped after splitting Talk out; the cause isn't pinned down.
+- The live captions depend on the bot sending RTVI transcription events over Daily. If none show, the call still works.
+
+## D52. Phone calls through Twilio or Telnyx (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-03 (provider, where it runs, how calls start, the token). Built the same day; **not tried on a real phone yet** (needs the Twilio account and ngrok).
+
+| Question | Options | Chosen |
+|---|---|---|
+| Phone provider for testing, without spending money | Twilio free trial · Plivo/Exotel trials · stay on browser calls | **Twilio free trial** |
+| Where the bot runs for phone calls | This Mac behind a free ngrok tunnel · Pipecat Cloud | **Mac + ngrok** |
+| How a call starts | A terminal command · a dashboard button · both | **Terminal command** |
+| Lock the public address | Require a signed one-time token · leave it open | **Require a token** |
+
+**How it's built:**
+- **`agent/phone.py`**, a separate server on `127.0.0.1:7861` that ngrok exposes. It has exactly two routes: `/healthz` and `/ws/<token>` (Twilio's audio stream). It checks the token, re-checks consent (it may have been withdrawn while the phone rang), then runs the same `run_bot()` as browser calls with `channel="twilio"`.
+  - **Why not the Pipecat dev runner (`agent/bot.py`, port 7860)?** Its routes are always all on: the browser-call endpoint and `POST /start`, which hands out connection tokens to anyone. Behind ngrok, a stranger could start sessions on the Sarvam/Gemini credit. Default chosen by Claude, as the way to honour "require a token".
+- **`agent/dial.py <customer_id>`:**
+  - refuses unknown or unconsented customers (D9) and numbers not in `+<country><number>` form;
+  - checks that the phone server answers through ngrok before calling;
+  - asks Twilio's REST API to call the customer, with TwiML that streams the call to `wss://<ngrok host>/ws/<token>`.
+  - The token is HMAC-signed with a key derived from `TWILIO_AUTH_TOKEN`, names the customer, expires after 5 minutes and works once.
+  - Twilio's usual trial errors are explained in plain words: unverified number (21219), country not allowed (21215), wrong credentials (20003).
+  - No Twilio SDK: one stdlib HTTP call.
+- **Phone audio:** `transport_params["twilio"]` in `agent/bot.py` uses the same RNNoise filter. Pipecat's Twilio serializer converts 8 kHz μ-law and hangs up the call when the agent ends it.
+- **Real numbers:** `python -m db.set_customer` adds or changes customers in the database only (Neon when `DATABASE_URL` is set). `data/customers.json` is in git and keeps its placeholder numbers. A new customer can't be called until `--consented` is given.
+
+**Checked:** 15 tests in `tests/test_phone_d52.py` (Twilio and the pipeline faked):
+- tokens: they round-trip, and replay, tampering, expiry and another account's secret are all refused;
+- the Twilio request carries the right To/From and a stream URL whose token only phone.py accepts;
+- unconsented, unknown and badly formatted customers are refused;
+- setup problems and Twilio errors are explained;
+- the server exposes nothing but `/healthz` and the token route, starts the agent once per token, and re-checks consent when the customer answers;
+- `set_customer` writes only to the database.
+
+Also a live start-up check: `/healthz` answered, `/start` and `/client/` were 404, and a stream with a made-up token was refused with 403 before any Sarvam/Gemini work.
+
+**Not checked:** a real call. Expect worse speech recognition than in the browser (8 kHz audio, D2) and a "trial account" announcement before each call.
+
+**Tradeoffs / to validate:**
+- Works only while the Mac, `phone.py` and ngrok are all running. Pipecat Cloud can take Twilio streams later, without ngrok.
+- A Twilio trial number is usually a US number, so calls to India use more trial credit and may be marked as spam by the carrier.
+- Voicemail isn't detected: if voicemail answers, the agent talks to it until the silence check ends the call.
+
+**Update, 2026-12-04: Twilio's trial couldn't call; Telnyx added (decided by Ronit).**
+- **Twilio:** checked read-only through its API. The new-style trial had a $0.00 balance, no number and no verified numbers, and the number and verified-number pages ask for an upgrade (money). No call is possible without adding funds.
+- **Telnyx:** after the free fraud review (pretrial to trial), it gave $5 credit and one verified number (Ronit's). `dial.py` now picks Telnyx when `TELNYX_API_KEY` is set (or `PHONE_PROVIDER=telnyx|twilio`).
+  - Telnyx's Call Control "Dial" (`POST /v2/calls`) is called with `stream_url=wss://<ngrok>/ws/<token>`, bidirectional RTP and PCMU, so no TeXML is needed. Pipecat's Telnyx serializer handles the audio and hangs up on EndFrame.
+  - `phone.py` gained `POST /telnyx/events`, the application's webhook, which only logs events. The call's channel is now whichever provider carried it.
+  - The token key is derived from the active provider's secret.
+  - 18 tests in `tests/test_phone_d52.py`.
+- **Blocker found:** Telnyx trial accounts can only buy a number from the account's country of origin (India, which needs local paperwork). The free US number was only offered at the pretrial level. So no free phone call yet. **Not tried on a real phone.**
+
+## D53. Each user has their own workspace: campaigns, customers and browser calls (decided by Ronit)
+
+**Decided by:** Ronit, 2026-12-04. Built the same day. Phone calls are parked (D52); calls are made in the browser.
+
+| Question | Options | Chosen |
+|---|---|---|
+| Who can sign in | Anyone, own workspace · invite-only, own workspace · teams (Clerk Organizations) | **Invite-only** (`ALLOWED_EMAILS`), **own workspace** |
+| Existing data (Acme campaign, 6 customers, 25 calls) | Becomes Ronit's workspace · a shared read-only demo | **Ronit's workspace** |
+| How customers are added | Form + CSV upload · form only | **Form + CSV** |
+
+**How it's built:**
+- **Ownership:** `campaigns.owner` holds the owner's lowercase email (Clerk session email). Customers, calls, feedback and tickets belong to whoever owns their campaign, so no other table changed.
+  - `web/queries.py` `_scope()` adds `campaign_id IN (campaigns WHERE owner = ?)` whenever the scope has an owner. The JSON API always passes one. The local HTML pages (127.0.0.1, no login) don't, and still show everything.
+  - Someone else's call, ticket, campaign or customer answers **404**, as if it didn't exist (`_own_*` checks in `web/app.py`). Moving a customer between campaigns, or adding one, only works within one workspace.
+  - API-made campaign ids get a random suffix (`acme-feedback-3f2a`), because ids are global and one workspace's names shouldn't clash with, or reveal, another's.
+  - Campaigns without an owner (old data, or the default campaign a new database seeds) belong to nobody. `python -m db.assign_owner <email>` hands them over (with `--dry-run`). Ronit's Neon data was assigned this way; the campaign rows were backed up first.
+- **Customers (`customers.py`, `/api/customers`):** name, phone (+country code), product, consent, and language (hinglish, hindi or english).
+  - Consent is off unless ticked, and only consented customers can be called (D9).
+  - CSV upload: header row with `name, phone` required, plus optional `product, consented, language`. Up to 500 rows and 200 KB. **All or nothing:** any bad row means nothing is added, and every problem is listed by row number.
+  - New customer ids are `cu_<random>`.
+- **Dashboard:** a new **Customers** page (list with a consent switch, add form, CSV upload with an example file). The campaign page links to it. A new workspace's Overview shows three getting-started steps instead of empty charts.
+- **Talk page, local mode (default chosen by Claude):** with no Pipecat key, `python -m web` sets `LOCAL_BOT_URL=http://localhost:7860`. The browser then starts a WebRTC call on the local bot (`@pipecat-ai/small-webrtc-transport` 1.11.2, pinned) with `{"customer_id"}` as the body, which `pick_customer()` already reads. So any of your consented customers can be called without restarting the bot with `CUSTOMER_ID`.
+  - The API checks ownership and consent before handing out the start URL. The dev runner itself trusts the body, which is acceptable because it only listens on this machine.
+- **Safety net found while building:** a test called a CLI whose `main()` loads `.env`, which put `DATABASE_URL` (Neon) back mid-test. Only a dry run ran, so nothing changed, but `tests/conftest.py` now also switches python-dotenv off for every test.
+
+**Checked:**
+- 7 tests in `tests/test_workspaces_d53.py`:
+  - a new workspace starts empty;
+  - every route answers 404 for someone else's ids;
+  - building a workspace end to end (campaign, form, CSV, consent, local call start);
+  - no cross-workspace adds or moves;
+  - bad input is explained, and a bad CSV adds nothing;
+  - CSV rules;
+  - `assign_owner` only touches unowned campaigns.
+- All 206 tests pass (5 skipped: they need a throwaway Postgres), and the Neon row counts were unchanged by them.
+- The dashboard typechecks, lints (only 3 old warnings) and builds.
+- The local bot answered the dashboard's CORS preflight and `/start` with a customer body.
+
+**Not checked:** the new pages in a signed-in browser, and a real browser call through the Talk page (needs Ronit's sign-in and microphone).
+
+**Tradeoffs / to validate:**
+- The main dashboard bundle is 605 KB (182 KB gzipped), up from about 504 KB. The call libraries are confirmed to be only in the Talk chunk; the cause of the rest isn't pinned down.
+- The local HTML dashboard on 127.0.0.1:8050 still shows every workspace (local admin view, D28).
+
+## D54. The call keeps its language in code, so Hindi callers hear Hindi to the end (decided by Ronit)
+
+**Problem (4 Dec test call):** Rahul spoke Hinglish and the agent replied in Hinglish, but the ticket number was read as "seven eight seven seven" and the goodbye was English ("Thanks so much for sharing that with us, Rahul..."). The ticket number was turned into English words in code; the goodbye is written inside the end_call tool, whose text was all English, and the model drifted back to English there. The opener, the silence goodbye and the time-limit goodbye were scripted in English only, and the customer's language setting (`language_hint`) wasn't used by the agent at all.
+
+**Decided by Ronit:**
+- Track the language in code (not only a prompt line).
+- Ticket numbers in Hindi digit words in Hindi/Hinglish calls ("saat aath saat saat"), English otherwise.
+- The scripted lines follow the customer's language setting; Ronit approves the Hinglish disclosure wording.
+
+**How it works (`agent/language.py`):**
+- The call starts in Hinglish if the customer's language is hindi or hinglish, else English.
+- `LanguageTracker` sits between STT and the user aggregator. Each final transcript is checked against common Roman Hindi words (or Devanagari). A clearly Hinglish or clearly English sentence switches the call; short or mixed ones ("Yes.", "ok") keep it. A switch updates the context's tools before the LLM sees that turn.
+- end_call's goodbye is told the call's language. In a Hinglish call it also gets a Hinglish example: in a replay of the 4 Dec call against Gemini, naming the language alone still gave an English goodbye; with the example, two replays gave two different Hinglish goodbyes.
+- escalate_to_human returns the ticket digits in the call's language, and its `next` starts with "Speak Hinglish/English".
+- The opener, silence goodbye and time-limit goodbye have English and Hinglish versions. The agent speaks in the feminine ("rahi hoon"), as the prompt's examples already do.
+- The bot logs a warning if a Hinglish call still ends with an English goodbye.
+
+**Tests:** `tests/test_language_d54.py` (detection on the 4 Dec lines, start language, opener in both languages, ticket digits, goodbye instruction, scripted goodbyes).
+
+**Tradeoffs / to validate:**
+- Detection is a word list, not a model. A Hinglish sentence made only of words that are also English ("Main point is noise") doesn't switch the call. Wrong switches are possible in mixed sentences.
+- The agent's voice is feminine in the Hinglish lines. A campaign whose agent name is male would need masculine forms; there is no gender setting yet.
+- `agent/textchat.py` tracks the language for ticket numbers but keeps its starting tools.
+
+## D55. LLM speed test: which model can answer within the 800 ms budget (test built by Claude, choice pending with Ronit)
+
+**Goal (Ronit):** 800 ms from the customer going quiet to the agent's first sound. Real calls measured 3.6 s typical (26 turns, 8 calls). With today's STT, turn detection and Sarvam TTS, about 650 ms goes outside the LLM, so the LLM has about 150 ms.
+
+**The test (`evals/llm_speed.py`):** fixed customer lines (the 4 Dec Hinglish call, a happy English call, a busy Hinglish caller) replayed through each model with the bot's prompt, opener, tools and language tracking. Streamed requests. "Wait" = customer line sent -> first full sentence ready for TTS (or end_call's goodbye complete), including any tool round trip. Code checks: reply language, at most one "?" per reply, at most three sentences, the right tools (ticket, callback, end_call). Candidates run when their key is in .env.
+
+**First run (4 Dec, 2 runs x 3 conversations):**
+
+| Model | Wait median | p90 | max | Checks |
+|---|---|---|---|---|
+| gemini-3.5-flash-lite (now, free tier) | 2,034 ms | 7,245 ms | 7,764 ms | 25/32 |
+| sarvam-105b-conversations | 276 ms | 427 ms | 687 ms | 21/32 |
+
+- Neither reaches 150 ms. Sarvam's LLM would put a turn at roughly 900 ms in total; Gemini's at roughly 2.7 s typical.
+- Gemini: one overload retry; once it answered an English customer in Hinglish; once it raised a ticket on a happy call.
+- Sarvam: never called end_call in the two longer conversations, kept asking questions after "No, that's all, thanks", and raised the ticket only after the customer said "bas itna hi". The busy caller was handled correctly (callback + hang-up). Tool calls themselves work (checked directly).
+- Not tested: Claude Haiku 5.5 (ANTHROPIC_API_KEY is empty), Qwen on Groq / Cerebras / Alibaba (no keys).
+
+**Limits of the test:** the customer lines are fixed, so a reply can be off-script ("Nahi, sab theek tha" answering a different question). The one-question check counts "?" and so also flags an echo like "Theek nahi chal raha hai? Kya ho raha hai?".
+
+**Second run, with Groq (4 Dec).** Groq offers `qwen/qwen3.8-27b` (run with reasoning off) and `openai/gpt-oss-120b` (reasoning low); the Qwen3-32B the test first assumed isn't listed. The first Groq run counted retry back-off as wait (Groq's free tier rate-limited most requests), so it was re-run with retry time taken out (and a later fix so retry time is only subtracted when it came before the measured moment; two negative values in that run are left out below). One run per conversation:
+
+| Model | Wait median | max | Checks | Rate-limited requests |
+|---|---|---|---|---|
+| qwen/qwen3.8-27b on Groq | ~415 ms | 648 ms | 12/16 | 11 |
+| gpt-oss-120b on Groq | ~390 ms | 953 ms | 8/11, 1 conversation errored | 9 |
+| sarvam-105b-conversations (run 2) | 271 ms | 829 ms | 23/32 | 0 |
+| gemini-3.5-flash-lite (this run) | 4,580 ms | 10,538 ms | 14/16 | 0 |
+
+- Qwen on Groq: no ticket for the purifier fault, and no hang-up in the two longer conversations (the same failure as Sarvam). Once Groq rejected its callback call for a missing `when`.
+- gpt-oss: once called a tool named "json" that doesn't exist (Groq rejected the request), and said goodbye as plain text twice (the bot's goodbye detector, D35, would hang up after 3 s).
+- Groq's free tier rate-limited 20 of about 40 requests; on a live call each of those is a failed turn, so Groq needs a paid tier for calls.
+- Gemini was slower than in run 1 (4.6 s typical), but again followed the rules best.
+
+**Where it stands:** the fast models (Sarvam, Qwen, gpt-oss) answer in 0.3-0.4 s, which puts a whole turn near 0.9-1.1 s, but none reliably raises tickets and hangs up on its own. Gemini does, at 2-5 s. Choice pending with Ronit.
+
+**Third Gemini run, with Ronit's new Gemini key (4 Dec, 2 runs x 3 conversations):** wait median 3,759 ms, p90 6,055 ms, max 14,040 ms; first token median 1,393 ms; 27/32 checks; 1 overload retry. No faster than the old key (2,034 / 2,421 / 4,580 ms medians in earlier runs), so the slowness is Gemini's service time, not the key's quota. The first token arrives about 1.4 s in, but the first full sentence takes far longer. Again, once it answered an English customer ("Yeah sure, go ahead.") in Hinglish.
+
+## D56. The live agent runs on Sarvam's LLM, with the call rules it breaks enforced in code (decided by Ronit)
+
+**Why:** D55: Sarvam's `sarvam-105b-conversations` answers in about 0.3 s (Gemini 2-5 s), has no rate limits on Ronit's key, and Sarvam already does STT and TTS. But on its own it didn't hang up when the customer was done and often missed tickets.
+
+**Decided by Ronit:** Sarvam + code guards.
+
+**How it works:**
+- `LIVE_LLM_PROVIDER=sarvam` picks the live agent's LLM (`llm_provider.live_provider()`); extraction and the eval judge stay on `LLM_PROVIDER` (Gemini). Unset, it falls back to `LLM_PROVIDER`, so nothing changes for a setup without it.
+- `agent/guards.py` checks each customer turn before the LLM answers (`GuardProcessor` in agent/bot.py, between the user aggregator and the LLM; only when the live LLM is Sarvam):
+  - **done** ("that's all", "bas itna hi", "bye", in a reply of at most 8 words with no "?"): a note plus a forced end_call. A forced call is reset as soon as the tool runs, so it covers one reply.
+  - **safety** (spark, shock, burn, smoke, fire, "jal gaya", "current laga") with no safety ticket yet: a note plus a forced escalate_to_human with trigger "safety".
+  - **problem** (stops, broken, leak, red light, "ruk jaata hai", "kaam nahi kar raha") with no ticket yet: a note to escalate if it matches a campaign trigger. Not forced. On at most 2 turns per call, because the first problem line is often vague ("theek nahi chal raha") and the details come next. *(Default chosen by Claude after the first guarded run raised the ticket in only 1 of 2 calls with a once-per-call note.)*
+- Notes are bracketed system notes (D18): extraction treats them as system lines.
+- `agent/textchat.py` has a Sarvam backend with the same guards; `evals/llm_speed.py --guards` runs them too.
+
+**Result (llm_speed, Sarvam with guards, 3 runs x 3 conversations):** wait median 302 ms, p90 568 ms, max 1,516 ms; 39/48 checks. Tickets 3/3 where expected and none where not, hang-ups 9/9 with goodbyes in the call's language, callbacks 3/3, language 9/9. Every remaining failure is style: two questions in one reply (often "how's it going? anything you liked or found annoying?") or more than three sentences. Without guards (D55) Sarvam scored 23/32, never hanging up in the longer conversations.
+
+**Tests:** `tests/test_guards_d56.py` (word lists, what each rule does, limits, the live/extraction provider split).
+
+**Tradeoffs / to validate:**
+- Word lists can be wrong both ways. A short "bye" mid-call ends it; a done phrase not on the list leaves the model to decide (it may ask more). A safety word in another sense ("fire" in "fire stick") would force a safety ticket.
+- Style is still prompt-only: Sarvam asks two questions in one reply more often than Gemini.
+- In one run Sarvam told a customer "our record shows it came on time" after they said delivery was late, and once said the team had put the issue "on priority". Watch real calls for invented or contradicting facts.
+- Not yet checked on a real voice call.
+
+## D57. Don't answer into the customer's pauses, and keep calls short (decided by Ronit)
+
+**Problems (4 Dec demo, call 20261204-202233-6d60, and Ronit's report):**
+- The agent started replying in the customer's mid-thought pauses: "It gets cut off." ... "In between." was split into two turns. Smart Turn v3 (Pipecat's default) ends the turn when it is over 50% sure, after 0.2 s of silence. With Gemini (1.5-4 s to answer) a wrong "finished" rarely showed, because the customer resumed before the agent spoke and Pipecat dropped the pending reply. With Sarvam (~0.4 s, D56) the agent now speaks first.
+- Two unsure turns sat through Pipecat's 3 s silence fallback (3.6 s and 5.9 s replies).
+- Calls ran long: the agent kept opening topics (delivery, then the product, then "how could we improve?") after the customer had said what mattered. The ticket tool's reply even told it to "carry on with a topic they haven't covered yet".
+
+**Why Pipecat didn't handle it:** it did what its defaults say. Pipecat provides the parts (VAD, Smart Turn, interruption handling) with general-purpose settings tuned for fast replies; how strict to be is left to the app. Its interruption handling covered the problem while the LLM was slow.
+
+**Decided by Ronit:** stricter Smart Turn; calls must close once the customer has said their piece.
+
+**How it works:**
+- `agent/smart_turn.py` `StrictSmartTurn`: the turn ends at once only when Smart Turn scores at least 0.85 (was 0.5); otherwise 1.2 s of silence ends it (was 3 s). Both can be tuned with `SMART_TURN_COMPLETE_AT` and `SMART_TURN_FALLBACK_SECS`. Every score is logged ("🔚 smart turn 0.72 -> wait") and written to `calls/<id>/turns.jsonl`, to tune from real calls. *(0.85 and 1.2 s are defaults chosen by Claude; the demo log doesn't record the scores, so it isn't known whether "It gets cut off." scored above 0.85.)*
+- Long calls (`agent/guards.py`, D56's guards, so Sarvam only): from the 5th customer turn (the "yes" to the opener counts), a note says not to open new topics and to wrap up (one short follow-up on what they just said is allowed); from the 7th, end_call is forced. A pending problem ticket comes first. *(5 and 7 are defaults chosen by Claude.)*
+- Prompt: "Keep the call short: about four questions in all. Never ask about something the customer has already told you..."; after an escalation, at most one more short question.
+- The ticket tool's `next` now says: one short follow-up about the problem, or goodbye. A first version ("if they are calm...") was read out by Sarvam as "Aap abhi calm hain, toh bas ek quick question", so it now also says never to describe the customer's mood.
+
+**Result (llm_speed, Sarvam + guards, 2 runs x 3 conversations):** the Hinglish fault call ends after 4 customer turns (ticket raised, number in Hindi, goodbye), the happy call ends at "No, that's all". Wait median 315 ms. Tests: `tests/test_guards_d56.py` (wrap/end rules, StrictSmartTurn threshold and fallback).
+
+**Not done:**
+- The echo self-interruption seen in the same demo (at 20:23:21 the mic picked up the agent's own "So around..." as "सो या इट्स है" and the agent cut itself off). Waiting on Ronit: headphones vs a guard for the agent's first second of speech.
+- Not yet checked on a real voice call. A customer who pauses longer than 1.2 s mid-thought will still be answered.
+
+## D58. Stop faster when the customer talks over the agent, wait longer when they're mid-thought, count only real answers (decided by Ronit)
+
+**Problems (4 Dec demos 20261204-204456-883e and 20261204-204625-44ba, Ronit: "The LLM is not stopping even after the user interrupts it"):**
+- Barge-in needed 3 recognised words that aren't backchannels (D40). Sarvam's Devanagari partials come slowly, so from the first word to the agent going quiet took 0.7-1.7 s ("आपको किसने बनाया": 31.86 -> 32.90 -> 33.53), plus ~0.5 s before the first word. An interruption of 1-2 words never stopped it: at 20:46:56 "Aur..." was ignored and the agent talked for 8 s more.
+- D57's 1.2 s silence fallback ended a turn that Smart Turn scored 0.01 (sure they were mid-thought), so the agent spoke over "Aur kabhi kabhi use karta hoon".
+- D57's wrap-up counted every customer turn, fragments included ("Aur kabhi kabhi", "Aapki. Haan. Aapki."), so it fired within a minute. Once it was on the customer's question "Toh banaya kisne?", and the agent said goodbye instead of answering.
+
+**Decided by Ronit ("Yes, all four"):**
+1. **Faster barge-in** (`agent/interruptions.py`, `bot.py`): while the agent talks, 2 words that aren't backchannels stop it (was 3; "haan", "accha", "hmm", "ok" still never count), and so does 0.8 s of continuous speech (Silero VAD) before any words come through (`INTERRUPT_VOICE_SECS`). A sound that long with no words makes an empty turn, and the agent carries on where it left off (EmptyUserTurnConfig). A pause of 0.2 s resets the timer, so a short "Aur" on its own still doesn't stop it. *(2 words and 0.8 s are defaults chosen by Claude.)*
+2. **Mid-thought wait** (`agent/smart_turn.py`): when Smart Turn scores below 0.2, the silence fallback is 2.5 s instead of 1.2 s (`SMART_TURN_MIDTHOUGHT_BELOW`, `SMART_TURN_MIDTHOUGHT_SECS`). Unsure scores (0.2 to 0.85) keep 1.2 s; 0.85 and up still ends the turn at once. *(0.2 and 2.5 s are defaults chosen by Claude.)*
+3. **Real answers only** (`agent/guards.py`): the wrap-up and end rules count replies with at least 3 different words that aren't backchannels and aren't a question ("?" or kaun/kisne/kyun/kahan, who/what/why...). So the thresholds are now 4 answers (wrap-up note) and 6 (forced end_call); the opener's "Haan" no longer counts. A turn that is a question never wraps up or ends the call; the agent answers it first. The time limit still ends any call. *(4 and 6 are defaults chosen by Claude.)*
+4. **Goodbyes stay uninterruptible** (D43): no change. With 3, they shouldn't come early.
+
+**Risks:** more false stops from noise or from echo the browser doesn't cancel (D57's echo note), since 0.8 s of voice stops the agent with no words needed. The silence a mid-thought customer gets before a reply is now up to 2.5 s.
+
+**Tests:** `tests/test_interruptions_d40.py` (2-word barge-in, the voice timer: fires after 0.8 s, not for a short sound, not while the agent is quiet, not during the goodbye), `tests/test_guards_d56.py` (the demo's fragments and questions aren't answers, a question never wraps up, the mid-thought fallback really holds the turn for 1.5 s of silence). 240 passed, 5 skipped.
+
+**Not done:**
+- Not yet checked on a real voice call.
+- Also seen in the demos and not fixed (prompt issues): the agent asked "use karte waqt overall experience kaisa raha?" 4 times in one call, and answered "who made you?" with "Mujhe ek AI assistant ne banaya hai".
+
+## D59. The live agent runs on Qwen via Groq instead of Sarvam's LLM (decided by Ronit)
+
+**Decided by Ronit:** use Groq with Qwen for the live agent instead of `sarvam-105b-conversations`. Sarvam stays for speech-to-text and the voice; extraction stays on Gemini.
+
+**How it works:**
+- `LIVE_LLM_PROVIDER=groq` (set in `.env`; Sarvam is one line away). Default model `qwen/qwen3.8-27b` (`LIVE_MODEL` overrides), run with `reasoning_effort="none"`, the fastest setting, which also keeps Qwen's `<think>` text out of what the agent says. Key: `GROQ_API_KEY`.
+- `agent/services.py` uses Pipecat's `GroqLLMService`; `agent/textchat.py` has a `GroqChat` backend.
+- The code guards (D56, D58) apply to Groq too (`llm_provider.GUARDED`): in D55, Qwen missed tickets and hang-ups the same way Sarvam did.
+
+**Speed test (llm_speed, Qwen on Groq + guards, 2 runs x 3 conversations, 4 Dec):** median wait 620 ms, p90 1576 ms (Sarvam with guards: 315 ms). Checks 19/21. Two problems:
+- **Rate limits:** Groq's free tier refused 19 requests in 6 short conversations (shown as "overloaded"; retry time is left out of the waits above). On a live call each refusal delays that turn by the retry back-off. Groq's paid tier is Ronit's call.
+- **Rejected tool calls:** twice, Qwen called end_call without one of its required fields (`reason`, `goodbye`), and Groq rejected the whole response ("tool call validation failed"). On a live call that turn fails, and the goodbye never comes. Not fixed yet; waiting on Ronit.
+
+Tests: `tests/test_guards_d56.py` (Groq is a guarded live provider; the service runs Qwen with reasoning off). 242 passed, 5 skipped.
+
+## D60. Speech-to-text trial: Cartesia added, and a streaming test for every provider (decided by Ronit)
+
+**Decided by Ronit:** test other speech-to-text providers against Sarvam, Cartesia included.
+
+**Why a new test:** `spike/stt_bench.py` (D11-D13) times batch uploads, but what decides how fast the agent stops when interrupted (D40, D58) and when it can reply is the streaming path. `spike/stt_stream_bench.py` plays each test clip in real time (20 ms chunks, Silero VAD frames, as on a call) through the bot's own `make_stt()`, so each provider runs with the exact settings the bot uses. Per clip it records:
+- **first word:** speech start to the first partial with any word;
+- **barge-in:** speech start to the first partial the bot would stop for (2 words that aren't backchannels, or a stop word, D58);
+- **final:** VAD stop to the final transcript;
+- **loose WER** of the final transcript (D12), on clean audio and an 8 kHz phone copy (D13).
+Providers without a key are skipped. Results append to `spike/results/stt_stream.jsonl`.
+
+**Cartesia in the bot:** `STT_PROVIDER=cartesia` uses Pipecat's `CartesiaSTTService` with `ink-whisper`, language `hi` (`CARTESIA_STT_MODEL`, `CARTESIA_STT_LANGUAGE`). One language per connection, so Hindi, and Hindi words come back in Devanagari. *(Model and language are defaults chosen by Claude.)*
+
+**Baseline, Sarvam saaras:v4 (realtime, translit), 12 synthetic clips from Sarvam's own voice (4 Dec):**
+
+| | first word | barge-in | final | loose WER |
+|---|---|---|---|---|
+| clean | 410 ms | 796 ms | +120 ms | 0.04 |
+| phone | 416 ms | 803 ms | +129 ms | 0.04 |
+
+Synthetic audio flatters every provider (D13), and Sarvam's own voice may flatter Sarvam. Errors seen: "noise" heard as "moist", "main" as "Ma'am". The "Haan ji. Product..." clip took 2 s to the barge-in point, correctly: "haan ji" never counts.
+
+**Not done yet:**
+- Deepgram and Cartesia not run: `DEEPGRAM_API_KEY` and `CARTESIA_API_KEY` are empty.
+- No real recordings: `spike/audio/` was empty, so the clips above are synthetic. Real voices (`spike/record.py`) are the test that counts.

@@ -24,6 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from call import CallState, NotCallable, load_campaign, load_customer, run_tool, tools_for  # noqa: E402
 from system_notes import strip_system_notes  # noqa: E402
 from goodbye import looks_like_goodbye  # noqa: E402
+import guards  # noqa: E402
+import language as lang  # noqa: E402
 from prompts import CALL_CONNECTED, build_system_prompt, opener  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -149,27 +151,100 @@ class GeminiChat:
         return self.log
 
 
-BACKENDS = {"anthropic": AnthropicChat, "gemini": GeminiChat}
+class SarvamChat:
+    """Sarvam's LLM over its OpenAI-compatible API (D56). Takes a guard note and a forced tool."""
+
+    extra: dict = {}
+
+    def __init__(self, system: str, first: str, model: str, tools: list[dict]):
+        self.client = self._client()
+        self.model = model
+        self.tools = [{"type": "function", "function": {
+            "name": t["name"], "description": t["description"],
+            "parameters": {"type": "object", "properties": t["properties"], "required": t["required"]}}}
+            for t in tools]
+        self.messages = [{"role": "system", "content": system}, {"role": "user", "content": CALL_CONNECTED},
+                         {"role": "assistant", "content": first}]
+
+    def reply(self, user_text: str | None, note: str | None = None, force: str | None = None):
+        if user_text is not None:
+            self.messages.append({"role": "user", "content": user_text})
+        if note:
+            self.messages.append({"role": "user", "content": note})
+        kw = {"tool_choice": {"type": "function", "function": {"name": force}}} if force else {}
+        msg = self.client.chat.completions.create(model=self.model, messages=self.messages, tools=self.tools,
+                                                  max_tokens=512, **self.extra, **kw).choices[0].message
+        calls = [(tc.id, tc.function.name, json.loads(tc.function.arguments or "{}")) for tc in msg.tool_calls or []]
+        entry = {"role": "assistant", "content": msg.content or ""}
+        if msg.tool_calls:
+            entry["tool_calls"] = [{"id": tc.id, "type": "function",
+                                    "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                                   for tc in msg.tool_calls]
+        self.messages.append(entry)
+        return ([msg.content.strip()] if msg.content and msg.content.strip() else []), calls
+
+    def tool_results(self, results: list[tuple]):
+        self.messages += [{"role": "tool", "tool_call_id": cid, "content": json.dumps(res)}
+                          for cid, _name, res in results]
+
+    def agent_said(self, text: str):
+        self.messages.append({"role": "assistant", "content": text})
+
+    def transcript(self) -> list[dict]:
+        return self.messages[1:]  # without the system prompt, like the other backends
+
+    @staticmethod
+    def _client():
+        import openai
+        key = os.environ["SARVAM_API_KEY"]
+        return openai.OpenAI(api_key=key, base_url="https://api.sarvam.ai/v1",
+                             default_headers={"api-subscription-key": key})
+
+
+class GroqChat(SarvamChat):
+    """Qwen on Groq, same OpenAI-compatible API, reasoning off (D59)."""
+
+    extra = {"reasoning_effort": "none"}
+
+    @staticmethod
+    def _client():
+        import openai
+        return openai.OpenAI(api_key=os.environ["GROQ_API_KEY"], base_url="https://api.groq.com/openai/v1")
+
+
+BACKENDS = {"anthropic": AnthropicChat, "gemini": GeminiChat, "sarvam": SarvamChat, "groq": GroqChat}
 
 
 class TextCall:
     def __init__(self, customer: dict):
-        self.provider, self.model = llm_provider.provider(), llm_provider.model("live")
+        self.provider, self.model = llm_provider.live_provider(), llm_provider.model("live")
         cv = load_campaign(customer)  # same campaign version for the whole call (D37)
         self.state = CallState(customer=customer, campaign_id=cv["campaign_id"],
-                               campaign_version=cv["version"])
+                               campaign_version=cv["version"], language=lang.start_language(customer))
         first = opener(customer, cv)
         self.chat = BACKENDS[self.provider](build_system_prompt(customer, cv), first, self.model,
-                                            tools_for(cv))
+                                            tools_for(cv, self.state.language))
         self.started = time.time()
+        self.answers = 0
         self.latencies_ms: list[int] = []
         speak(first)
 
     def customer_says(self, text: str):
+        # The ticket number follows the language; the tools stay as they started (D54).
+        self.state.language = lang.detect(text) or self.state.language
+        # Sarvam and Groq get the code-enforced rules, as in the voice bot (D56, D59).
+        self.answers += guards.is_answer(text)  # fragments and questions don't count (D58)
+        g = guards.check(text, self.state, self.answers) if self.provider in llm_provider.GUARDED else guards.Guard()
+        if g.note:
+            self.state.guards_used.append(g.rule)
         pending: str | None = text
         while True:
             t0 = time.perf_counter()
-            texts, calls = self.chat.reply(pending)
+            if g.note:
+                texts, calls = self.chat.reply(pending, note=g.note, force=g.force_tool)
+                g = guards.Guard()  # note and forced tool: first request of the turn only
+            else:
+                texts, calls = self.chat.reply(pending)
             pending = None
             self.latencies_ms.append(round((time.perf_counter() - t0) * 1000))
             for t in texts:
@@ -220,6 +295,8 @@ def main():
     try:
         if not llm_provider.api_key():
             sys.exit(f"Set {llm_provider.api_key_var()} in .env (LLM_PROVIDER={llm_provider.provider()})")
+        if not os.getenv(llm_provider.live_api_key_var()):
+            sys.exit(f"Set {llm_provider.live_api_key_var()} in .env (live agent: {llm_provider.live_provider()})")
     except RuntimeError as e:
         sys.exit(str(e))
 

@@ -1,14 +1,19 @@
 import { ClerkProvider, Show, SignIn } from '@clerk/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { lazy, Suspense } from 'react'
 import { BrowserRouter, Route, Routes } from 'react-router'
-import { Layout, Logo } from '@/components/layout'
+import { Layout, Loading, Logo } from '@/components/layout'
 import { Toaster } from '@/components/ui/sonner'
 import { ApiError } from '@/lib/api'
 import { CallPage } from '@/pages/call'
 import { CampaignPage } from '@/pages/campaign'
 import { CampaignsPage } from '@/pages/campaigns'
+import { CustomersPage } from '@/pages/customers'
 import { EscalationsPage } from '@/pages/escalations'
 import { OverviewPage } from '@/pages/overview'
+
+// The call client (Daily) is big and only this page needs it, so it loads on first visit.
+const TalkPage = lazy(() => import('@/pages/talk').then((m) => ({ default: m.TalkPage })))
 
 const PUBLISHABLE_KEY = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined
 
@@ -61,6 +66,8 @@ export default function App() {
                 <Route path="escalations" element={<EscalationsPage />} />
                 <Route path="campaigns" element={<CampaignsPage />} />
                 <Route path="campaigns/:id" element={<CampaignPage />} />
+                <Route path="customers" element={<CustomersPage />} />
+                <Route path="talk" element={<Suspense fallback={<Loading />}><TalkPage /></Suspense>} />
               </Route>
             </Routes>
           </Show>

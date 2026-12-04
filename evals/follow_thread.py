@@ -120,7 +120,7 @@ def main():
 
     model = llm_provider.model("live")
     print(f"follow-the-thread eval: {args.runs} runs x {len(SCENARIOS)} scenarios, "
-          f"{llm_provider.provider()}/{model}\n")
+          f"{llm_provider.live_provider()}/{model}\n")
     rows = []
     for scenario in SCENARIOS:
         for i in range(args.runs):

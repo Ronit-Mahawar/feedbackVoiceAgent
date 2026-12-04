@@ -69,11 +69,12 @@ def test_tool_results_say_how_to_hang_up():
     state = CallState(customer=load_customer("c001"))
     esc = run_tool(state, "escalate_to_human", {"issue": "x", "severity": "normal"})
     cb = run_tool(state, "schedule_callback", {"when": "kal shaam 6 baje"})
-    assert "end_call" in esc["next"] and "carry on" in esc["next"]
+    # after a ticket: at most one more short question, then end (D57, was "carry on" with new topics)
+    assert "end_call" in esc["next"] and "one short follow-up" in esc["next"]
     assert "end_call" in cb["next"]
 
 
 def test_prompt_says_end_call_is_the_only_way_to_hang_up():
     prompt = build_system_prompt(load_customer("c001"))
     assert "end_call is the only way to hang up" in prompt
-    assert "After an escalation the call isn't over" in prompt
+    assert "After an escalation, if they're calm and the call is still short" in prompt

@@ -21,6 +21,28 @@ function Kpi({ label, value, note }: { label: string; value: React.ReactNode; no
   )
 }
 
+/** A new workspace (D53): nothing to show yet, so say how to get the first results. */
+function GetStarted() {
+  const steps = [
+    { to: '/campaigns', label: 'Create a campaign', note: 'Your company name, what the agent should learn, and when it should escalate.' },
+    { to: '/customers', label: 'Add customers', note: 'One at a time or from a CSV. Only those who agreed to be called can be called.' },
+    { to: '/talk', label: 'Make a call', note: 'Play one of your customers in the browser. The results show up here.' },
+  ]
+  return (
+    <Panel title="Welcome to your workspace" sub="Your campaigns, customers and calls are only visible to you.">
+      <ol className="space-y-4">
+        {steps.map((s, i) => (
+          <li key={s.to} className="flex gap-3">
+            <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-brand/15 text-sm font-medium text-brand">{i + 1}</span>
+            <div><Link className="font-medium text-brand hover:underline" to={s.to}>{s.label}</Link>
+              <p className="text-sm text-muted-foreground">{s.note}</p></div>
+          </li>
+        ))}
+      </ol>
+    </Panel>
+  )
+}
+
 const segColor = { positive: 'bg-pos text-white', middle: 'bg-mid text-foreground', negative: 'bg-neg text-white' }
 
 export function OverviewPage() {
@@ -34,6 +56,8 @@ export function OverviewPage() {
   const issueMax = Math.max(1, ...data.issue_categories.map((c) => c.open))
   const outcomeMax = Math.max(1, ...data.outcomes.map((o) => o.n))
   const escLink = `/escalations${scope.campaign ? `?campaign=${scope.campaign}` : ''}`
+
+  if (!scope.campaigns.length) return <GetStarted />
 
   return (
     <>

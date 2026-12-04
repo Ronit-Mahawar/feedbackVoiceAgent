@@ -48,6 +48,9 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setenv("FEEDBACK_DB", str(db))
     from db import demo as demo_mod
     demo_mod.build(db)
+    from db.database import assign_unowned, connect
+    with connect() as conn:  # the sample data is the owner's workspace (D53)
+        assign_unowned(conn, "owner@example.com")
     monkeypatch.setenv("CLERK_JWKS_URL", JWKS_URL)
     monkeypatch.setenv("ALLOWED_EMAILS", "owner@example.com, teammate@example.com")
     monkeypatch.setenv("DASHBOARD_ORIGINS", "http://localhost:5173")
@@ -71,7 +74,7 @@ def code(r):
 def test_allowed_email_gets_in(api):
     r = get(api, "/api/me", token())
     assert r.status_code == 200
-    assert r.json() == {"id": "user_1", "email": "owner@example.com", "is_demo": True}
+    assert r.json() == {"id": "user_1", "email": "owner@example.com", "is_demo": True, "has_campaigns": True}
 
 
 @pytest.mark.parametrize("tok, status, why", [
@@ -146,6 +149,22 @@ def test_resolve_escalation(api, h):
     assert api.post("/api/escalations/ESC-4217/resolve", headers=h).json()["resolved"] is True
     assert api.post("/api/escalations/ESC-4217/resolve", headers=h).json()["resolved"] is False
     assert api.get("/api/overview", headers=h).json()["overview"]["open_escalations"] == 1
+
+
+def test_mark_ticket_invalid(api, h):
+    """D48: the dashboard can mark a ticket raised by mistake as invalid, with a reason."""
+    url = "/api/escalations/ESC-4217/invalid"
+    assert api.post(url, json={"note": "x"}).status_code == 401
+    assert api.post(url, json={"note": "   "}, headers=h).status_code == 400
+    assert api.post(url, json={"note": "x" * 301}, headers=h).status_code == 400
+    assert api.post("/api/escalations/ESC-404/invalid", json={"note": "x"}, headers=h).status_code == 404
+    r = api.post(url, json={"note": " STT misheard 'refund' "}, headers=h)
+    assert r.status_code == 200 and r.json()["note"] == "STT misheard 'refund'"
+    rows = {e["ticket"]: e for e in api.get("/api/escalations", headers=h).json()["escalations"]}
+    assert rows["ESC-4217"]["status"] == "invalid" and rows["ESC-4217"]["note"] == "STT misheard 'refund'"
+    again = api.post(url, json={"note": "y"}, headers=h)
+    assert again.status_code == 409 and code(again) == "not_open"
+    assert api.post("/api/escalations/ESC-4217/resolve", headers=h).json()["resolved"] is False
 
 
 def test_campaign_create_edit_and_move(api, h):
