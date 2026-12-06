@@ -11,7 +11,8 @@ English only. So the code keeps the call's language:
 - the scripted lines and the tool text follow it.
 
 Hindi is written in Roman script throughout, as the voice rules ask (Sarvam reads Roman
-Hinglish best). The agent speaks in the feminine ("rahi hoon"), as the prompt's examples do.
+Hinglish best). The agent is a man (Kabir, with Sarvam's male voice "shubh"), so the scripted
+lines use masculine forms ("raha hoon", "karunga"), as the prompt asks the model to (D62).
 """
 import re
 
@@ -74,9 +75,9 @@ def say_digits(number: str, language: str = ENGLISH) -> str:
 def opener(language: str, first: str, agent_name: str, company: str, product: str) -> str:
     """The scripted first line with the AI + recording disclosure (D9, D18)."""
     if language == HINGLISH:
-        return (f"Hello, kya main {first} ji se baat kar rahi hoon? Main {agent_name} hoon, {company} ki "
+        return (f"Hello, kya main {first} ji se baat kar raha hoon? Main {agent_name} hoon, {company} ka "
                 f"AI assistant. Yeh call record ho rahi hai. Main aapke {product} ke baare mein call kar "
-                f"rahi hoon. Kya aapke paas do minute hain?")
+                f"raha hoon. Kya aapke paas do minute hain?")
     return (f"Hi, is this {first}? This is {agent_name}, {company}'s AI assistant. "
             f"This call is recorded. I'm calling about your {product}. "
             f"Do you have two minutes?")
@@ -84,7 +85,7 @@ def opener(language: str, first: str, agent_name: str, company: str, product: st
 
 NO_RESPONSE_GOODBYE = {
     ENGLISH: "Looks like I've lost you. I'll try another time. Take care!",
-    HINGLISH: "Lagta hai aapki aawaaz nahi aa rahi. Main baad mein phir call karungi. Take care!",
+    HINGLISH: "Lagta hai aapki aawaaz nahi aa rahi. Main baad mein phir call karunga. Take care!",
 }
 TIME_LIMIT_GOODBYE = {
     ENGLISH: "I'm so sorry, I have to wrap up now. Thank you so much for your time!",

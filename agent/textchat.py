@@ -25,6 +25,7 @@ from call import CallState, NotCallable, load_campaign, load_customer, run_tool,
 from system_notes import strip_system_notes  # noqa: E402
 from goodbye import looks_like_goodbye  # noqa: E402
 import guards  # noqa: E402
+from reply_filters import ThinkStripper  # noqa: E402
 import language as lang  # noqa: E402
 from prompts import CALL_CONNECTED, build_system_prompt, opener  # noqa: E402
 
@@ -34,7 +35,7 @@ import llm_provider  # noqa: E402  (ROOT is on sys.path via call.py)
 
 
 def speak(text: str):
-    print(f"\n\033[36mMaya:\033[0m {text}")
+    print(f"\n\033[36mAgent:\033[0m {text}")
 
 
 # ---------- one backend per vendor ----------
@@ -151,6 +152,15 @@ class GeminiChat:
         return self.log
 
 
+def strip_think(text: str) -> str:
+    """The whole reply is here (not streamed), so a draft before a stray "</think>" goes too."""
+    low = text.lower()
+    if "</think>" in low and "<think>" not in low[:low.find("</think>")]:
+        text = text[low.rfind("</think>") + len("</think>"):]
+    s = ThinkStripper()
+    return s.feed(text) + s.flush()
+
+
 class SarvamChat:
     """Sarvam's LLM over its OpenAI-compatible API (D56). Takes a guard note and a forced tool."""
 
@@ -181,7 +191,8 @@ class SarvamChat:
                                     "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
                                    for tc in msg.tool_calls]
         self.messages.append(entry)
-        return ([msg.content.strip()] if msg.content and msg.content.strip() else []), calls
+        text = strip_think(msg.content or "").strip()  # as the voice bot's ThinkFilter (D61)
+        return ([text] if text else []), calls
 
     def tool_results(self, results: list[tuple]):
         self.messages += [{"role": "tool", "tool_call_id": cid, "content": json.dumps(res)}
@@ -204,7 +215,7 @@ class SarvamChat:
 class GroqChat(SarvamChat):
     """Qwen on Groq, same OpenAI-compatible API, reasoning off (D59)."""
 
-    extra = {"reasoning_effort": "none"}
+    extra = {"reasoning_effort": "none", "extra_body": {"reasoning_format": "hidden"}}  # D61
 
     @staticmethod
     def _client():

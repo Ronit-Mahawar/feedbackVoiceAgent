@@ -37,6 +37,14 @@ STOP_WORDS = {
     # English heard as Devanagari
     "स्टॉप", "स्टोप", "वेट", "वेइट", "होल्ड", "एक्सक्यूज़", "एक्सक्यूज", "लिसन", "हेलो", "हैलो",
 }
+# Short questions said over the agent mean "I didn't follow": "Kya?", "Kaun?" (D64). In the
+# 7 Dec demo a lone "Kya?" was one word, so the agent talked on and it was thrown away.
+QUESTION_WORDS = {
+    "kya", "kyaa", "kaun", "kon", "kaise", "kahan", "kahaan", "kyun", "kyon", "kab",
+    "what", "who", "huh", "pardon",
+    "क्या", "कौन", "कैसे", "कहाँ", "कहां", "क्यों", "क्यूं", "कब", "व्हाट", "पार्डन",
+}
+STOP_WORDS |= QUESTION_WORDS
 STOP_PHRASES = [
     ("ek", "minute"), ("ek", "minut"), ("ek", "second"), ("ek", "sec"), ("one", "second"),
     ("one", "minute"), ("nahi", "nahi"), ("nahin", "nahin"), ("no", "no"),

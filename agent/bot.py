@@ -6,6 +6,9 @@ Open:  http://localhost:7860  in Chrome, click Connect, talk.
 Every call writes calls/<call_id>/:
     transcript.json - conversation + call outcome (input for Phase 3 extraction)
     latency.jsonl   - per-reply voice-to-voice latency with a per-stage breakdown
+    audio.wav       - the call's audio (D63): left = the customer as VAD and STT hear it
+                      (after RNNoise), right = the agent. audio.json says where it starts.
+                      RECORD_AUDIO=0 in .env turns it off.
 """
 import asyncio
 import json
@@ -13,6 +16,7 @@ import os
 import secrets
 import sys
 import time
+import wave
 from datetime import datetime
 from pathlib import Path
 
@@ -26,11 +30,12 @@ import language as lang  # noqa: E402
 import llm_provider  # noqa: E402
 from prompts import (CALL_CONNECTED, EMPTY_TURN_RESUME, IDLE_NUDGE, TIME_UP,  # noqa: E402
                      build_system_prompt, opener)
-from services import check_env, make_llm, make_stt, make_tts  # noqa: E402
+from services import check_env, make_llm, make_stt, make_tts, warm_up_llm  # noqa: E402
+from reply_filters import EmptyReplyGuard, ThinkFilter  # noqa: E402
 from system_notes import SystemNoteFilter  # noqa: E402
 from goodbye import looks_like_goodbye  # noqa: E402
 from interruptions import StopWordsUserTurnStartStrategy  # noqa: E402
-from smart_turn import StrictSmartTurn  # noqa: E402
+from smart_turn import StrictSmartTurn, TranscriptTurnStop  # noqa: E402
 
 from extraction.ingest import ingest_call  # noqa: E402  (ROOT is on sys.path via call.py)
 
@@ -41,6 +46,7 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer  # noqa: E402
 from pipecat.frames.frames import (EndFrame, EndWorkerFrame,  # noqa: E402
                                    Frame, FunctionCallResultProperties, LLMMessagesAppendFrame,
                                    TranscriptionFrame, TTSSpeakFrame)
+from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor  # noqa: E402
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # noqa: E402
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver  # noqa: E402
 from pipecat.pipeline.pipeline import Pipeline  # noqa: E402
@@ -58,7 +64,6 @@ from pipecat.runner.utils import create_transport  # noqa: E402
 from pipecat.services.llm_service import FunctionCallParams  # noqa: E402
 from pipecat.transports.base_transport import TransportParams  # noqa: E402
 from pipecat.turns.empty_user_turn import EmptyUserTurnConfig  # noqa: E402
-from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import TurnAnalyzerUserTurnStopStrategy  # noqa: E402
 from pipecat.turns.user_turn_strategies import UserTurnStrategies  # noqa: E402
 from pipecat.workers.runner import WorkerRunner  # noqa: E402
 
@@ -71,6 +76,8 @@ SOFT_LIMIT_SECS = 240   # nudge the agent to wrap up
 HARD_LIMIT_SECS = 360   # end no matter what
 INTERRUPT_MIN_WORDS = 2  # non-backchannel words to cut the agent off; stop words need one (D38, D40, D58)
 INTERRUPT_VOICE_SECS = float(os.getenv("INTERRUPT_VOICE_SECS", "0.8"))  # or this long talking over it (D58)
+RECORD_AUDIO = os.getenv("RECORD_AUDIO", "1") != "0"  # calls/<id>/audio.wav, to debug what VAD/STT heard (D63)
+RECORD_RATE = 16000     # what VAD and STT get; the agent's 24 kHz voice is resampled down to match
 
 def _daily_params():
     # Imported only when a Daily session starts (Pipecat Cloud's `createDailyRoom`, D45).
@@ -115,6 +122,25 @@ class CallLog:
         with open(self.dir / "latency.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
 
+    def audio(self, pcm: bytes, sample_rate: int, num_channels: int, starts_at: float):
+        """Save the call's audio (D63). `starts_at` is when recording began, as time.time()."""
+        if not pcm:
+            return
+        with wave.open(str(self.dir / "audio.wav"), "wb") as w:
+            w.setnchannels(num_channels)
+            w.setsampwidth(2)
+            w.setframerate(sample_rate)
+            w.writeframes(pcm)
+        (self.dir / "audio.json").write_text(json.dumps({
+            # Second 0 of audio.wav is this many seconds into the call, the clock that
+            # latency.jsonl and turns.jsonl use for "t".
+            "starts_at_t": round(starts_at - self.started, 2),
+            "sample_rate": sample_rate,
+            "channels": ["customer, as VAD and STT hear it (after RNNoise)", "agent"][:num_channels],
+            "seconds": round(len(pcm) / (2 * num_channels * sample_rate), 1),
+        }, indent=2))
+        logger.info(f"🎙  saved call audio ({len(pcm) / (2 * num_channels * sample_rate):.0f} s)")
+
     def transcript(self, context: LLMContext, state: CallState, channel: str):
         (self.dir / "transcript.json").write_text(json.dumps({
             "call_id": self.call_id,
@@ -143,7 +169,8 @@ def user_params(on_score=None) -> LLMUserAggregatorParams:
     - Stop: Smart Turn v3 decides when they've finished, with a stricter bar than Pipecat's
       default (agent/smart_turn.py, D57): the turn ends at once only when it's at least 85%
       sure, else after 1.2 s of silence (2.5 s when it's sure they're mid-thought, D58), so a
-      fast reply doesn't land in a mid-thought pause.
+      fast reply doesn't land in a mid-thought pause. When it's unsure, the final transcript
+      decides: a full sentence ends the turn after 0.25 s, a trailing filler waits 2.5 s (D61).
     - A turn with no words at all (noise that slipped through) makes the agent carry on
       where it left off instead of asking them to repeat.
     """
@@ -151,7 +178,7 @@ def user_params(on_score=None) -> LLMUserAggregatorParams:
         vad_analyzer=SileroVADAnalyzer(),
         user_turn_strategies=UserTurnStrategies(
             start=[StopWordsUserTurnStartStrategy(min_words=INTERRUPT_MIN_WORDS, voice_secs=INTERRUPT_VOICE_SECS)],
-            stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=StrictSmartTurn(on_score=on_score))]),
+            stop=[TranscriptTurnStop(turn_analyzer=StrictSmartTurn(on_score=on_score))]),
         empty_user_turn=EmptyUserTurnConfig(interrupted_prompt=EMPTY_TURN_RESUME),
         user_idle_timeout=IDLE_SECS,
     )
@@ -228,7 +255,9 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     state = CallState(customer=customer, campaign_id=cv["campaign_id"], campaign_version=cv["version"],
                       language=lang.start_language(customer))
     stt, tts = make_stt(), make_tts()
-    llm = make_llm(build_system_prompt(customer, cv))
+    system_prompt = build_system_prompt(customer, cv)
+    llm = make_llm(system_prompt)
+    warm_tasks: list[asyncio.Task] = []
 
     # The context starts with a bracketed system note (Claude and Gemini want a user-role first
     # message); the scripted opener is then appended as the agent's first turn (D18).
@@ -250,8 +279,30 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     tracker = LanguageTracker(state, lambda language: context.set_tools(tool_schemas(cv, language)))
     # GuardProcessor: rules the fast live LLMs (Sarvam, Qwen on Groq) don't keep by themselves (D56, D59).
     guard = [GuardProcessor(state)] if llm_provider.live_needs_guards() else []
-    pipeline = Pipeline([transport.input(), stt, tracker, user_agg, *guard, llm, SystemNoteFilter(), tts,
-                         transport.output(), assistant_agg])
+    # ThinkFilter: never speak Qwen's thinking text. EmptyReplyGuard: a reply with no text gets a
+    # short "could you say that again?" instead of silence (D61).
+    # Recorder: after the output, so it gets the customer's audio (already through RNNoise, as
+    # VAD and STT got it) and the agent's audio as it was played, lined up in time (D63).
+    recorder = (AudioBufferProcessor(sample_rate=RECORD_RATE, num_channels=2, auto_start_recording=True)
+                if RECORD_AUDIO else None)
+    pipeline = Pipeline([transport.input(), stt, tracker, user_agg, *guard, llm, ThinkFilter(), SystemNoteFilter(),
+                         EmptyReplyGuard(state, context), tts, transport.output(),
+                         *([recorder] if recorder else []), assistant_agg])
+
+    if recorder:
+        record_started = {"at": time.time()}
+
+        @recorder.event_handler("on_recording_started")
+        async def _on_recording_started(_rec):
+            record_started["at"] = time.time()
+
+        @recorder.event_handler("on_audio_data")
+        async def _on_audio(_rec, audio, sample_rate, num_channels):
+            # buffer_size=0: called once, when the call ends (EndFrame or CancelFrame)
+            try:
+                log.audio(audio, sample_rate, num_channels, record_started["at"])
+            except Exception as e:  # noqa: BLE001  a failed save must never break the call
+                logger.warning(f"🎙  couldn't save call audio: {e}")
 
     latency = UserBotLatencyObserver()
     worker = PipelineWorker(pipeline,
@@ -338,6 +389,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         # context as the agent's first turn, so the disclosure is guaranteed.
         await worker.queue_frames([TTSSpeakFrame(opener(customer, cv))])
         timer = asyncio.create_task(call_timer())
+        warm_tasks.append(asyncio.create_task(warm_up_llm(llm, system_prompt)))  # while the opener plays (D61)
 
     # ---------- goodbye without end_call (D35) ----------
     goodbye_wait: asyncio.Task | None = None

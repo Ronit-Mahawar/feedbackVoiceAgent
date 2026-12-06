@@ -29,7 +29,7 @@ DEFAULT_CAMPAIGN_ID = "acme-feedback"
 DEFAULT_CAMPAIGN = {
     "name": "Acme post-purchase feedback",
     "company": "Acme",
-    "agent_name": "Maya",
+    "agent_name": "Kabir",  # male, to match the default Sarvam voice "shubh" (D62)
     "topics": [
         {"id": "product", "name": "Product experience",
          "learn": "How the product has been overall, how they use it, what they love and what has "

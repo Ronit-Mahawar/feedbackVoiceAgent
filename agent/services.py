@@ -159,6 +159,30 @@ def make_tts():
     raise RuntimeError(f"Unknown TTS_PROVIDER={provider}")
 
 
+GROQ_EXTRA_BODY = {"reasoning_format": "hidden"}
+
+
+async def warm_up_llm(llm, system_prompt: str) -> None:
+    """One tiny request when a call connects, through the service's own client (D61).
+
+    It opens the connection the first real reply will reuse, while the scripted opener plays,
+    and lets the provider see the system prompt first. Bumblebee measured the first reply
+    going from 253 to 155 ms with this. Groq only; a failure is logged and ignored.
+    """
+    if llm_provider.live_provider() != "groq":
+        return
+    import time
+    t0 = time.perf_counter()
+    try:
+        await llm._client.chat.completions.create(
+            model=llm_provider.model("live"), max_completion_tokens=1, reasoning_effort="none",
+            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": "[call connected]"}],
+            extra_body=GROQ_EXTRA_BODY)
+        logger.info(f"🔥 LLM warm-up done in {(time.perf_counter() - t0) * 1000:.0f} ms")
+    except Exception as e:  # noqa: BLE001  a warm-up must never break a call
+        logger.warning(f"LLM warm-up failed: {e}")
+
+
 def make_llm(system_prompt: str):
     provider = llm_provider.live_provider()
     model = llm_provider.model("live")
@@ -175,12 +199,17 @@ def make_llm(system_prompt: str):
     if provider == "groq":
         from pipecat.services.groq.llm import GroqLLMService
 
-        # Qwen on Groq (D59). Reasoning off: the fastest first token (~0.4 s, D55), and it keeps
-        # Qwen's <think> text out of what the agent says. Guards as for Sarvam (D56).
+        # Qwen on Groq (D59). Reasoning off: the fastest first token (~0.4 s, D55). Qwen still
+        # streams its thinking now and then, so Groq is also asked to hide it (reasoning_format
+        # goes in extra_body: the OpenAI SDK rejects it as a top-level argument), and
+        # reply_filters.ThinkFilter is the backstop (D61). Output capped at 256 tokens: a spoken
+        # reply or a tool call is far shorter, and Groq's free tier counts the cap against its
+        # 1,000 output tokens a minute. Guards as for Sarvam (D56).
         return GroqLLMService(
             api_key=_need("GROQ_API_KEY"),
             settings=GroqLLMService.Settings(model=model, system_instruction=system_prompt,
-                                             max_completion_tokens=512, reasoning_effort="none"),
+                                             max_completion_tokens=256, reasoning_effort="none",
+                                             extra={"extra_body": GROQ_EXTRA_BODY}),
         )
     if provider == "gemini":
         from pipecat.services.google.llm import GoogleLLMService

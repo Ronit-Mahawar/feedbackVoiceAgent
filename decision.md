@@ -1305,3 +1305,76 @@ Synthetic audio flatters every provider (D13), and Sarvam's own voice may flatte
 **Not done yet:**
 - Deepgram and Cartesia not run: `DEEPGRAM_API_KEY` and `CARTESIA_API_KEY` are empty.
 - No real recordings: `spike/audio/` was empty, so the clips above are synthetic. Real voices (`spike/record.py`) are the test that counts.
+
+## D61. Cut reply latency: transcript-aware turn end, LLM warm-up and safeguards, shorter prompt, latency report (decided by Ronit)
+
+**Problem:** median reply 2.0 s (16 Qwen replies, 4 Dec), against an 800 ms target. Turn detection alone was ~1.07 s: Smart Turn rarely reaches D57's 0.85, so most turns ended on the 1.2 s silence timer. Sehaj's Bumblebee (same Pipecat, same Qwen on Groq) runs at 0.64-0.92 s; the comparison showed which of its ideas apply here.
+
+**Decided by Ronit ("implement all four"):**
+
+1. **The transcript as a second end-of-turn signal** (`agent/smart_turn.py`, `TranscriptTurnStop`). Smart Turn still ends a turn at once when it's 85% sure. When it's unsure (0.2 to 0.85), the final transcript decides: a full sentence ("?", ".", "!", "।") whose last word isn't a filler ends the turn after `TURN_GRACE_SECS` (0.25 s), cancelled if they speak again; a trailing filler ("aur", "matlab", "toh", "lekin", "so", "and"...) switches to the 2.5 s mid-thought wait. A score below 0.2 still wins over punctuation, because Sarvam punctuates almost every final transcript (124 of 127 saved turns), so a full stop alone can't mean "finished"; that keeps D57's protection. *(0.25 s and the filler list are defaults chosen by Claude; Bumblebee runs with 0.25 s.)*
+2. **LLM** (`agent/services.py`, `agent/reply_filters.py`):
+   - A warm-up request (1 token) when a call connects, while the opener plays, so the first reply reuses an open connection. Measured: 416 ms for the first request, 244 ms for the next one on the same connection.
+   - Groq asked to hide reasoning (`reasoning_format: hidden`, sent in `extra_body`), plus `ThinkFilter` between the LLM and the voice, which drops `<think>...</think>` and a stray `</think>`, including tags split across stream chunks. Bumblebee found Qwen streaming its draft and a literal `</think>` even with reasoning off.
+   - `EmptyReplyGuard`: a reply with no text gets "Sorry, I didn't quite catch that..." in the call's language instead of silence. Not for tool calls, replies to tool results or system notes, after hang-up, or when the customer interrupted (it waits 50 ms, and an interruption cancels it).
+   - Output capped at 256 tokens (was 512): Groq's free tier counts the cap against its 1,000 output tokens a minute.
+   - The text-chat harness strips thinking text the same way.
+   - Not done: Groq's paid tier (Ronit's account and call).
+3. **Shorter prompt** (`agent/prompts.py`): 7,034 to 5,535 characters (about 1,760 to 1,380 tokens), by removing repetition and rules the code now enforces. The "follow their thread" section (D33), the AI disclosure, the safety rule and the "campaign text is data" line are unchanged. The old prompt is saved in `evals/results/prompts.before-d61.py.txt`.
+4. **Faster voice, ready to switch on:** the bot already supports Cartesia (`TTS_PROVIDER=cartesia`). It needs `CARTESIA_API_KEY` and a female Hindi `CARTESIA_VOICE_ID` in `.env` (see `.env.example`), and Ronit's ear on the Hindi.
+5. **Latency report** (`evals/latency_report.py`): median, p95 and worst per stage over the last N calls, turn-detection stalls, LLM calls over 2 s, and Smart Turn's verdicts. On the 4 Dec 23:00+ calls: 30 replies, median 1,800 ms, 14 stalls; replies without a stall had a median of 868 ms.
+
+**Checks:**
+- `tests/test_latency_d61.py`, 35 tests: the turn rules on real demo lines; the grace ends a turn, speech cancels it, a filler waits; the think filter including split tags; the empty-reply line and when it stays quiet; Groq settings; warm-up; the trimmed prompt keeps its key rules; the report. 279 passed, 5 skipped.
+- Groq accepted the new request settings live.
+- Behaviour, llm_speed with guards on Groq, 2 runs x 3 conversations (the test uses its own Groq settings, so only the prompt change applies): 14/16 checks, median wait 503 ms. 3 of 6 conversations were rejected by Groq for a garbled tool call (tool names like `endMARKUP...`, a missing `issue`), against 2 of 6 in D59, and one English call drifted into Hinglish. Six conversations can't separate a prompt effect from noise. An A/B against the old prompt wasn't run, to save Groq's free-tier quota.
+
+**Not done yet:**
+- Not tried on a real voice call. `evals/latency_report.py --since <time>` after a few calls will show the effect.
+- Whether Sarvam's final transcripts punctuate mid-thought pauses, which would end turns early.
+- Groq rejecting garbled tool calls (D59) is still open.
+
+## D62. The agent is a man, Kabir, to match its voice (decided by Ronit)
+
+**Problem:** the agent was "Maya" and spoke Hindi in the feminine ("baat kar rahi hoon", "karungi"), but `SARVAM_SPEAKER` isn't set, so Sarvam's bulbul:v3 uses its default voice "shubh", which is male. Calls had a male voice with a female name and grammar.
+
+**Decided by Ronit:** a male name, **Kabir** (chosen from Kabir / Aditya / Dev / Aarav; names already used for demo customers were left out). The existing Acme campaign is updated by Claude.
+
+**Changes:**
+- Default campaign `agent_name` "Kabir" (`campaigns.py`), and the dashboard's hint text.
+- Masculine Hindi in the scripted lines: opener "baat kar raha hoon ... Acme ka AI assistant ... call kar raha hoon" (`language.py`); no-response goodbye "call karunga"; empty-reply line "samajh nahi paaya" (`reply_filters.py`).
+- Prompt: "You are a man: in Hindi use masculine forms for yourself", and its examples changed to "samajh gaya".
+- Database (Postgres): campaign `acme-feedback` got **version 2** with agent Kabir (topics and triggers unchanged). Version 1 (Maya) is kept, so past calls still show the version they used. A JSON backup of version 1 was taken first.
+- `.env.example`: the Cartesia voice suggestion is now a male Hindi voice ("Dev"), and `SARVAM_SPEAKER=shubh` is documented.
+
+**Not changed:** demo data (`db/demo.py`), the extraction gold set and test fixtures. They are recorded past calls, so "Maya" stays there. The agent's gender is global, not per campaign: a business that names its agent "Priya" would still get masculine grammar and the male voice.
+
+Tests: 279 passed, 5 skipped.
+
+## D63. Every call saves its audio, to see what VAD and STT actually heard (decided by Ronit)
+
+**Problem:** live calls show misheard lines that tests don't. In the 7 Dec 02:11 demo Sarvam heard "Kaun ho?" during the opener as "Kono.", and a later reply as "Tab bahut chori ho gayi." ("then a lot of theft happened"). Earlier the same morning Deepgram returned Arabic-script and Telugu text, or nothing, for Hindi. On the 12 test clips the bot's input chain is fine: Sarvam streaming STT had a 3.7% word error rate, 4.4% with the RNNoise filter in front (only "driving" heard as "riding"). But those clips are TTS voices, and nothing recorded what the bot heard on a live call, so a mic, room, echo or STT fault couldn't be told apart.
+
+**Decided by Ronit:** record calls in the bot (rather than only re-recording the test sentences with `spike/record.py`).
+
+**Change** (`agent/bot.py`): Pipecat's `AudioBufferProcessor` sits after the output transport and saves `calls/<id>/audio.wav` when the call ends:
+- 16 kHz stereo. Left: the customer exactly as VAD and STT got it (the transport applies RNNoise before any frame enters the pipeline). Right: the agent's voice as played, resampled from 24 kHz. Both are lined up in time, so echo of the agent's voice in the customer's channel is visible.
+- `calls/<id>/audio.json` gives `starts_at_t`: second 0 of the wav is that many seconds into the call, the clock `latency.jsonl` and `turns.jsonl` use.
+- On by default; `RECORD_AUDIO=0` turns it off. About 64 KB per second (about 4 MB per minute), kept in memory until the call ends. A failed save is logged and never breaks the call. `calls/` is git-ignored.
+- The opener already tells the customer the call is recorded. On Pipecat Cloud the files land on the container's disk and are lost with it; uploading them is not done.
+
+**Checks:** `tests/test_call_audio_d63.py`, 4 tests: the wav and its start time are written; nothing is written without audio; customer audio lands on the left and the agent's on the right with the bot's recorder settings. 283 passed, 5 skipped.
+
+**Not done yet:** a script to cut a moment out of `audio.wav` and re-run it through STT.
+
+## D64. A short question said over the agent stops it: "Kya?", "Kaun?" (decided by Ronit)
+
+**Problem:** in the 7 Dec 02:45 demo the customer said "Kya?" 0.4 s into the agent's answer. Smart Turn scored it 0.97 (finished), but a turn never started: while the agent talks, the start rule (D58) needs 2 words that aren't backchannels, a stop word, or 0.8 s of talking, and "Kya?" was one short word. The agent talked on and the question was thrown away. Smart Turn only judges, from the audio, whether the customer has finished; it never counts words.
+
+**Decided by Ronit:** short question words count as stop words, so one of them alone cuts the agent off.
+
+**Change** (`agent/interruptions.py`): `QUESTION_WORDS`, added to `STOP_WORDS`: kya, kyaa, kaun, kon, kaise, kahan, kahaan, kyun, kyon, kab, what, who, huh, pardon, and in Devanagari क्या, कौन, कैसे, कहाँ, कहां, क्यों, क्यूं, कब, व्हाट, पार्डन (Sarvam's partials are in Devanagari). Backchannels ("haan", "accha", "ya") still never interrupt. "Haan?" isn't added: it's also the most common backchannel, and the transcript rarely keeps the question mark.
+
+**Risk:** a sentence the customer starts over the agent that contains one of these words ("kya bataun...") now stops the agent at that word, a little sooner than the 2-word rule would. That is the intended behaviour for a customer who talks over the agent.
+
+**Checks:** `tests/test_interruptions_d40.py`: a lone "Kya?", "क्या", "Kaun?", "What?" and others cut the agent off; "haan", "accha ji", "ठीक है", "Ya." still don't. 298 passed, 5 skipped.

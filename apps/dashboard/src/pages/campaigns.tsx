@@ -66,7 +66,7 @@ export function CampaignsPage() {
           <div className="space-y-2">
             <Label htmlFor="company">Company name</Label>
             <Input id="company" maxLength={40} required value={company} onChange={(e) => setCompany(e.target.value)} placeholder="e.g. Acme" />
-            <p className="text-xs text-muted-foreground">Spoken by the agent: "This is Maya, Acme's AI assistant".</p>
+            <p className="text-xs text-muted-foreground">Spoken by the agent: "This is Kabir, Acme's AI assistant".</p>
           </div>
           <Button type="submit" disabled={create.isPending}>Create campaign</Button>
         </form>
