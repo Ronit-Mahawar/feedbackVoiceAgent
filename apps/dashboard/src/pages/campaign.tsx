@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router'
-import { Empty, Panel, SectionTitle } from '@/components/bits'
-import { label } from '@/lib/format'
+import { Empty, PageHeader, Panel, SectionTitle } from '@/components/bits'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { BarChart3, Mic } from 'lucide-react'
+import { label, localTime } from '@/lib/format'
 import { AccessProblem, Loading } from '@/components/layout'
 import { Problems } from '@/pages/campaigns'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -92,18 +94,24 @@ function CampaignEditor({ data, notice, setNotice }: {
 
   return (
     <>
-      <Link to="/campaigns" className="text-sm text-brand hover:underline">← All campaigns</Link>
-      <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1">
-        <h1 className="font-heading text-3xl">{current.name}</h1>
-        <span className="text-sm text-muted-foreground">Version {current.version} · saved {current.created_at.slice(0, 16)}</span>
-        <Link className="text-sm text-brand hover:underline" to={`/?campaign=${data.campaign_id}`}>See results</Link>
-      </div>
+      <PageHeader
+        back={<Link to="/campaigns" className="text-sm text-brand hover:underline">← All campaigns</Link>}
+        title={current.name}
+        sub={`Version ${current.version} · saved ${localTime(current.created_at)} · ${data.members.length} customer${data.members.length === 1 ? '' : 's'}`}
+        actions={<>
+          <Button asChild variant="outline"><Link to={`/?campaign=${data.campaign_id}`}><BarChart3 className="size-4" />See results</Link></Button>
+          {/* Try the saved version as one of this campaign's customers (D70). */}
+          {data.members[0]
+            ? <Button asChild><Link to={`/talk?customer=${encodeURIComponent(data.members[0].id)}`}><Mic className="size-4" />Test call</Link></Button>
+            : <Button disabled title="Add a customer to this campaign first"><Mic className="size-4" />Test call</Button>}
+        </>}
+      />
 
       {save.error && <Problems title="Not saved. Fix these and save again:" problems={save.error.problems.length ? save.error.problems : [save.error.message]} />}
       {!save.error && notice && <Alert><AlertDescription>{notice}</AlertDescription></Alert>}
 
       <div className="grid gap-6 lg:grid-cols-12">
-        <Panel className="lg:col-span-8" title="What the agent learns and escalates"
+        <Panel className="self-start lg:col-span-8" title="Campaign setup"
           sub="Saving creates a new version. Calls already made keep the version they used.">
           <form className="space-y-4" onSubmit={(e) => {
             e.preventDefault()
@@ -113,6 +121,14 @@ function CampaignEditor({ data, notice, setNotice }: {
                 : 'Nothing changed, so no new version was saved.'),
             })
           }}>
+            <Tabs defaultValue="agent">
+              <TabsList className="flex-wrap">
+                <TabsTrigger value="agent">Agent</TabsTrigger>
+                <TabsTrigger value="product">Product</TabsTrigger>
+                <TabsTrigger value="goals">Goals</TabsTrigger>
+                <TabsTrigger value="escalation">Escalation</TabsTrigger>
+              </TabsList>
+              <TabsContent value="agent" className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2"><Label htmlFor="company">Company name</Label>
                 <Input id="company" required maxLength={limits.name} value={draft.company}
@@ -122,7 +138,6 @@ function CampaignEditor({ data, notice, setNotice }: {
                   onChange={(e) => setDraft({ ...draft, agent_name: e.target.value })} /></div>
             </div>
 
-            <SectionTitle>The agent</SectionTitle>
             <p className="text-sm text-muted-foreground">How the agent sounds on the call. The gender also sets the Hindi it uses for itself ("samajh gaya" or "samajh gayi"), so pick an agent name to match. Voices are Sarvam's; another voice provider keeps its own voice.</p>
             <div className="grid gap-3 sm:grid-cols-2">
               {choice('ag', 'Voice', draft.agent.gender, opts.genders.map((g) => [g, `${cap(g)} voice`]), (v) => setAgent({ gender: v }))}
@@ -133,7 +148,8 @@ function CampaignEditor({ data, notice, setNotice }: {
               {choice('alen', 'Call length', draft.agent.length, Object.entries(opts.lengths), (v) => setAgent({ length: v }))}
             </div>
 
-            <SectionTitle>About the product</SectionTitle>
+              </TabsContent>
+              <TabsContent value="product" className="space-y-4">
             <p className="text-sm text-muted-foreground">Facts the agent answers customers' questions from. It won't add to them: a question that isn't covered here becomes a support ticket, and the call carries on. All optional; leave a row empty to remove it.</p>
             <div className="space-y-1"><Label htmlFor="pdesc" className="text-xs">What it is and its main features</Label>
               <Textarea id="pdesc" rows={3} maxLength={limits.product.description} value={draft.product.description}
@@ -173,6 +189,8 @@ function CampaignEditor({ data, notice, setNotice }: {
               ))}
             </div>
 
+              </TabsContent>
+              <TabsContent value="goals" className="space-y-4">
             <SectionTitle>Topics to learn about (up to {limits.topics})</SectionTitle>
             <p className="text-sm text-muted-foreground">The agent brings these up as the conversation allows, following the customer's lead. Tick <strong>Must ask</strong> for the ones it has to cover before saying goodbye; after each call, any it missed is flagged on the call's page. Leave a row empty to remove it.</p>
             {musts > mustMax && (
@@ -195,6 +213,8 @@ function CampaignEditor({ data, notice, setNotice }: {
               </div>
             ))}
 
+              </TabsContent>
+              <TabsContent value="escalation" className="space-y-4">
             <SectionTitle>Escalate when (up to {limits.triggers})</SectionTitle>
             <p className="text-sm text-muted-foreground">When the customer says something that matches, the agent opens a support ticket and reads the number out. After the call, a check opens a ticket for any trigger the agent missed.</p>
             <div className="rounded-lg border border-brand/40 bg-brand/5 p-3 text-sm"><strong>Always escalated, urgent:</strong> {limits.safety}. This can't be turned off.</div>
@@ -212,8 +232,12 @@ function CampaignEditor({ data, notice, setNotice }: {
               </div>
             ))}
 
-            <div className="flex flex-wrap items-center gap-4">
-              <Button type="submit" disabled={save.isPending}>Save as new version</Button>
+              </TabsContent>
+            </Tabs>
+
+            {/* One save for every tab: the draft keeps edits made on the others. */}
+            <div className="sticky bottom-0 -mx-6 flex flex-wrap items-center gap-4 border-t bg-card px-6 py-3">
+              <Button type="submit" disabled={save.isPending}>{save.isPending ? 'Saving…' : 'Save as new version'}</Button>
               <span className="text-xs text-muted-foreground">Text is kept to one line and {limits.text} characters, because it goes into the agent's instructions.</span>
             </div>
           </form>
@@ -248,7 +272,7 @@ function CampaignEditor({ data, notice, setNotice }: {
               <TableBody>{data.versions.map((v) => (
                 <TableRow key={v.version}>
                   <TableCell>v{v.version}</TableCell>
-                  <TableCell className="text-muted-foreground">{v.created_at.slice(0, 16)}</TableCell>
+                  <TableCell className="text-muted-foreground">{localTime(v.created_at)}</TableCell>
                   <TableCell className="text-right tabular-nums">{v.calls
                     ? <Link className="text-brand hover:underline" to={`/?campaign=${data.campaign_id}&version=${v.version}`}>{v.calls}</Link> : 0}</TableCell>
                 </TableRow>

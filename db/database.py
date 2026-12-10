@@ -22,6 +22,8 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -273,6 +275,43 @@ def json_false(conn, alias: str, key: str) -> str:
 _PG_NOW = "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"  # same text as SQLite's datetime('now')
 _PG_READY: set[str] = set()  # schema created once per process, not on every request
 
+# Postgres connections are reused (D70). Opening one to Neon costs about 2.5 s from India (TLS
+# plus the server's own start-up), and every dashboard page made two, so pages took 10-15 s.
+# Idle connections wait here for the next request; one idle longer than _POOL_IDLE_SECS is
+# dropped instead of reused, because Neon suspends an idle database (5 minutes by default) and
+# that closes its connections. Each request still gets a connection of its own.
+_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "4"))
+_POOL_IDLE_SECS = float(os.getenv("DB_POOL_IDLE_SECS", "240"))
+_BACKFILL_EVERY_SECS = 300
+_pool: dict[str, list[tuple["PostgresConn", float]]] = {}
+_pool_lock = threading.Lock()
+_last_backfill: dict[str, float] = {}
+
+
+def _borrow(url: str) -> "PostgresConn | None":
+    now = time.monotonic()
+    with _pool_lock:
+        idle = _pool.get(url, [])
+        while idle:
+            conn, since = idle.pop()
+            if now - since < _POOL_IDLE_SECS and not conn.raw.closed:
+                return conn
+            conn.close()  # too old: the server may have closed it
+    return None
+
+
+def _give_back(url: str, conn: "PostgresConn") -> None:
+    from psycopg.pq import TransactionStatus
+    if conn.raw.closed or conn.raw.info.transaction_status != TransactionStatus.IDLE:
+        conn.close()
+        return
+    with _pool_lock:
+        idle = _pool.setdefault(url, [])
+        if len(idle) < _POOL_SIZE:
+            idle.append((conn, time.monotonic()))
+            return
+    conn.close()
+
 
 def _setup(conn) -> None:
     if dialect(conn) == "postgres":
@@ -293,17 +332,31 @@ def connect(path: Path | None = None, url: str | None = None):
     """
     url = url or (None if path else database_url())
     if url:
-        conn = PostgresConn(url)
+        conn = _borrow(url) or PostgresConn(url)
         try:
             if url not in _PG_READY:
                 _setup(conn)
                 _PG_READY.add(url)
-            else:
-                _backfill(conn)
+                _last_backfill[url] = time.monotonic()
+            elif time.monotonic() - _last_backfill.get(url, 0) > _BACKFILL_EVERY_SECS:
+                _backfill(conn)  # cheap, but three round trips: not on every request
+                _last_backfill[url] = time.monotonic()
             conn.commit()
         except Exception:
             conn.close()
             raise
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            try:
+                conn.raw.rollback()
+            except Exception:  # noqa: BLE001  a broken connection is closed below
+                pass
+            raise
+        finally:
+            _give_back(url, conn)
+        return
     else:
         path = path or db_path()
         path.parent.mkdir(parents=True, exist_ok=True)

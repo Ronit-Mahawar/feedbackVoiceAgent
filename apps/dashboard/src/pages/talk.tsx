@@ -12,8 +12,8 @@ import { DailyTransport } from '@pipecat-ai/daily-transport'
 import { SmallWebRTCTransport } from '@pipecat-ai/small-webrtc-transport'
 import { Mic, PhoneOff } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router'
-import { Empty, Panel } from '@/components/bits'
+import { Link, useSearchParams } from 'react-router'
+import { Empty, PageHeader, Panel } from '@/components/bits'
 import { AccessProblem, Loading } from '@/components/layout'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -67,7 +67,10 @@ function Talk({ info }: { info: TalkInfo }) {
   const busy = starting || BUSY.has(state)
 
   const { mode, customers } = info
-  const chosen = customer ?? customers[0]?.id
+  // ?customer= from a campaign's "Test call" button (D70), if that customer can be called
+  const [params] = useSearchParams()
+  const asked = params.get('customer')
+  const chosen = customer ?? (customers.some((c) => c.id === asked) ? asked! : customers[0]?.id)
 
   async function start() {
     if (!client || !chosen) return
@@ -99,6 +102,8 @@ function Talk({ info }: { info: TalkInfo }) {
   }
 
   return (
+    <>
+    <PageHeader title="Test call" sub="Call your agent from the browser as one of your customers. It uses the campaign's latest version, and the call is saved and extracted like any other." />
     <div className="grid gap-6 lg:grid-cols-12">
       <Panel className="lg:col-span-5" title="Talk to the agent"
         sub="A real call over the browser, the same agent customers get. It's saved and extracted like any other call.">
@@ -156,6 +161,7 @@ function Talk({ info }: { info: TalkInfo }) {
         <Captions />
       </Panel>
     </div>
+    </>
   )
 }
 

@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { toast } from 'sonner'
-import { Empty, Panel } from '@/components/bits'
+import { Empty, PageHeader, Panel } from '@/components/bits'
 import { AccessProblem, Loading } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -41,6 +41,8 @@ export function CustomersPage() {
   const preferred = campaigns.some((c) => c.id === params.get('campaign')) ? params.get('campaign')! : campaigns[0].id
 
   return (
+    <>
+    <PageHeader title="Customers" sub="The people your agent calls. Only customers who agreed to be called can be called." />
     <div className="grid gap-6 lg:grid-cols-12">
       <Panel className="lg:col-span-8" title="Customers"
         sub="Only customers who agreed to be called can be called. Consent is off until you turn it on.">
@@ -60,6 +62,7 @@ export function CustomersPage() {
         <ImportCsv campaigns={campaigns} preferred={preferred} maxRows={data.limits.csv_rows} />
       </div>
     </div>
+    </>
   )
 }
 

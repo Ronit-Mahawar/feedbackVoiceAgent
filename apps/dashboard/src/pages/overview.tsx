@@ -1,12 +1,15 @@
 import { Link } from 'react-router'
-import { Empty, HBar, Panel, SentimentChip, SeverityMark } from '@/components/bits'
-import { duration, plural } from '@/lib/format'
+import { Empty, HBar, PageHeader, Panel, SentimentChip, SeverityMark } from '@/components/bits'
+import { Check } from 'lucide-react'
+import { useState } from 'react'
+import { useSearchParams } from 'react-router'
+import { duration, localTime, plural } from '@/lib/format'
 import { AccessProblem, Loading } from '@/components/layout'
-import { ScopeFilter, useScopeQuery } from '@/components/scope-filter'
+import { RangeFilter, ScopeFilter, useScopeQuery } from '@/components/scope-filter'
 import { Card, CardContent } from '@/components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useApiQuery } from '@/lib/api'
-import type { OverviewResponse } from '@/lib/types'
+import type { Me, OverviewResponse } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 function Kpi({ label, value, note }: { label: string; value: React.ReactNode; note: React.ReactNode }) {
@@ -21,20 +24,33 @@ function Kpi({ label, value, note }: { label: string; value: React.ReactNode; no
   )
 }
 
-/** A new workspace (D53): nothing to show yet, so say how to get the first results. */
-function GetStarted() {
+/** Getting started (D53, D70): the setup steps, ticked off from what the workspace really has.
+ *  Shown until every step is done. */
+function GetStarted({ setup }: { setup: Me['setup'] }) {
   const steps = [
-    { to: '/campaigns', label: 'Create a campaign', note: 'Your company name, what the agent should learn, and when it should escalate.' },
-    { to: '/customers', label: 'Add customers', note: 'One at a time or from a CSV. Only those who agreed to be called can be called.' },
-    { to: '/talk', label: 'Make a call', note: 'Play one of your customers in the browser. The results show up here.' },
+    { to: '/campaigns', done: setup.campaigns > 0, label: 'Create a campaign',
+      note: 'Your company, the agent (voice, tone, language), and the goals it should cover.' },
+    { to: '/campaigns', done: setup.product_info, label: 'Describe your product',
+      note: "On the campaign's Product tab, so the agent can answer customers' questions." },
+    { to: '/customers', done: setup.customers > 0, label: 'Add customers who agreed to be called',
+      note: 'One at a time or from a CSV. Only customers who consented can be called.' },
+    { to: '/talk', done: setup.calls > 0, label: 'Make a test call',
+      note: 'Play one of your customers in the browser. Results appear here a moment after the call.' },
   ]
+  const done = steps.filter((s) => s.done).length
   return (
-    <Panel title="Welcome to your workspace" sub="Your campaigns, customers and calls are only visible to you.">
-      <ol className="space-y-4">
+    <Panel title="Get your agent ready" sub={`${done} of ${steps.length} steps done. Your campaigns, customers and calls are only visible to you.`}>
+      <div className="mb-4 h-1.5 overflow-hidden rounded-full bg-muted">
+        <div className="h-full rounded-full bg-brand transition-all" style={{ width: `${(100 * done) / steps.length}%` }} />
+      </div>
+      <ol className="grid gap-4 sm:grid-cols-2">
         {steps.map((s, i) => (
-          <li key={s.to} className="flex gap-3">
-            <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-brand/15 text-sm font-medium text-brand">{i + 1}</span>
-            <div><Link className="font-medium text-brand hover:underline" to={s.to}>{s.label}</Link>
+          <li key={s.label} className="flex gap-3">
+            <span className={cn('flex size-6 shrink-0 items-center justify-center rounded-full text-sm font-medium',
+              s.done ? 'bg-pos text-white' : 'bg-brand/15 text-brand')}>
+              {s.done ? <Check className="size-3.5" aria-label="Done" /> : i + 1}
+            </span>
+            <div><Link className={cn('font-medium hover:underline', s.done ? 'text-muted-foreground line-through' : 'text-brand')} to={s.to}>{s.label}</Link>
               <p className="text-sm text-muted-foreground">{s.note}</p></div>
           </li>
         ))}
@@ -43,10 +59,47 @@ function GetStarted() {
   )
 }
 
+/** Calls per day (D70): bars for all calls, the darker part the ones that gave feedback. Days
+ *  without calls show as gaps, so a quiet week looks quiet. */
+function CallsTrend({ perDay, days }: { perDay: OverviewResponse['per_day']; days: number | null }) {
+  const [end] = useState(() => new Date())  // "today", fixed for the life of the page
+  if (!perDay.length) return <Empty>No calls in this period.</Empty>
+  const byDay = new Map(perDay.map((d) => [d.day, d]))
+  const start = days ? new Date(end.getTime() - (days - 1) * 86_400_000) : new Date(`${perDay[0].day}T00:00:00Z`)
+  const series: { day: string; calls: number; feedback: number }[] = []
+  for (let t = Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()); t <= end.getTime() && series.length < 400; t += 86_400_000) {
+    const day = new Date(t).toISOString().slice(0, 10)
+    series.push(byDay.get(day) ?? { day, calls: 0, feedback: 0 })
+  }
+  const max = Math.max(1, ...series.map((d) => d.calls))
+  return (
+    <div>
+      <div className="flex h-36 items-end gap-[2px]" role="img"
+        aria-label={`Calls per day: ${perDay.map((d) => `${d.day} ${d.calls}`).join(', ')}`}>
+        {series.map((d) => (
+          <div key={d.day} className="group relative flex h-full flex-1 flex-col justify-end" title={`${d.day}: ${d.calls} calls, ${d.feedback} with feedback`}>
+            <div className="w-full rounded-t-sm bg-pos/30" style={{ height: `${(100 * (d.calls - d.feedback)) / max}%` }} />
+            <div className={cn('w-full bg-pos', d.calls - d.feedback === 0 && 'rounded-t-sm')} style={{ height: `${(100 * d.feedback) / max}%` }} />
+          </div>
+        ))}
+      </div>
+      <div className="mt-2 flex justify-between text-xs text-muted-foreground">
+        <span>{series[0]?.day}</span><span>{series[series.length - 1]?.day}</span>
+      </div>
+      <div className="mt-2 flex gap-4 text-xs text-muted-foreground">
+        <span className="flex items-center gap-1.5"><i className="size-2.5 rounded-sm bg-pos" />Gave feedback</span>
+        <span className="flex items-center gap-1.5"><i className="size-2.5 rounded-sm bg-pos/30" />Other calls</span>
+      </div>
+    </div>
+  )
+}
+
 const segColor = { positive: 'bg-pos text-white', middle: 'bg-mid text-foreground', negative: 'bg-neg text-white' }
 
 export function OverviewPage() {
   const qs = useScopeQuery()
+  const [params] = useSearchParams()
+  const me = useApiQuery<Me>('/api/me')
   const { data, error, isPending } = useApiQuery<OverviewResponse>(`/api/overview${qs}`)
   if (isPending) return <Loading />
   if (error) return <AccessProblem error={error} />
@@ -57,11 +110,21 @@ export function OverviewPage() {
   const outcomeMax = Math.max(1, ...data.outcomes.map((o) => o.n))
   const escLink = `/escalations${scope.campaign ? `?campaign=${scope.campaign}` : ''}`
 
-  if (!scope.campaigns.length) return <GetStarted />
+  const setup = me.data?.setup
+  const setupLeft = setup && !(setup.campaigns && setup.product_info && setup.customers && setup.calls)
+  if (!scope.campaigns.length) {
+    return <>
+      <PageHeader title="Welcome" sub="Set up your first campaign, then see what customers say here." />
+      {setup && <GetStarted setup={setup} />}
+    </>
+  }
+  const days = Number(params.get('days')) || null
 
   return (
     <>
-      <ScopeFilter scope={scope} />
+      <PageHeader title="Overview" sub="What customers are saying across your calls, and what needs your attention." />
+      {setupLeft && <GetStarted setup={setup} />}
+      <ScopeFilter scope={scope}><RangeFilter /></ScopeFilter>
 
       <section className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
         <Kpi label="Calls" value={ov.calls}
@@ -76,6 +139,10 @@ export function OverviewPage() {
       </section>
 
       <div className="grid gap-6 lg:grid-cols-12">
+        <Panel className="lg:col-span-12" title="Calls per day" sub={days ? `Last ${days} days` : 'Since the first call'}>
+          <CallsTrend perDay={data.per_day} days={days} />
+        </Panel>
+
         <Panel className="lg:col-span-5" title="Overall sentiment" sub="Calls with extracted feedback">
           {totalSentiment ? (
             <>
@@ -147,7 +214,7 @@ export function OverviewPage() {
                   <TableCell>{i.category_label}</TableCell>
                   <TableCell>{i.name}</TableCell>
                   <TableCell className="text-muted-foreground">{i.product}</TableCell>
-                  <TableCell><Link className="text-brand hover:underline" to={`/calls/${i.call_id}`}>{i.created_at.slice(0, 10)}</Link></TableCell>
+                  <TableCell><Link className="text-brand hover:underline" to={`/calls/${i.call_id}`}>{localTime(i.created_at).slice(0, 10)}</Link></TableCell>
                 </TableRow>
               ))}</TableBody>
             </Table>
@@ -163,14 +230,15 @@ export function OverviewPage() {
                   <TableCell>{c.name}</TableCell>
                   <TableCell className="text-muted-foreground">{c.phone}</TableCell>
                   <TableCell>{c.callback_time}</TableCell>
-                  <TableCell><Link className="text-brand hover:underline" to={`/calls/${c.call_id}`}>{c.created_at.slice(0, 16)}</Link></TableCell>
+                  <TableCell><Link className="text-brand hover:underline" to={`/calls/${c.call_id}`}>{localTime(c.created_at)}</Link></TableCell>
                 </TableRow>
               ))}</TableBody>
             </Table>
           </Panel>
         )}
 
-        <Panel className="lg:col-span-12" title="Recent calls" sub="Click a call to read the transcript and its extracted feedback">
+        <Panel className="lg:col-span-12" title="Recent calls" sub="The latest ten; every call, with search and filters, is on the Calls page"
+          action={<Link className="text-sm text-brand hover:underline" to={`/calls${qs}`}>All calls →</Link>}>
           {data.calls.length ? (
             <Table>
               <TableHeader><TableRow>
@@ -179,7 +247,7 @@ export function OverviewPage() {
               </TableRow></TableHeader>
               <TableBody>{data.calls.map((c) => (
                 <TableRow key={c.id}>
-                  <TableCell><Link className="text-brand hover:underline" to={`/calls/${c.id}`}>{c.created_at.slice(0, 16)}</Link></TableCell>
+                  <TableCell><Link className="text-brand hover:underline" to={`/calls/${c.id}`}>{localTime(c.created_at)}</Link></TableCell>
                   <TableCell>{c.name}<div className="text-xs text-muted-foreground">{c.product}</div></TableCell>
                   <TableCell>{c.outcome_label}{c.callback_time && <div className="text-xs text-muted-foreground">call back: {c.callback_time}</div>}</TableCell>
                   <TableCell><SentimentChip s={c.overall_sentiment} /></TableCell>
@@ -192,7 +260,7 @@ export function OverviewPage() {
                 </TableRow>
               ))}</TableBody>
             </Table>
-          ) : <Empty>No calls yet. Make one with <code>python agent/textchat.py</code>.</Empty>}
+          ) : <Empty>No calls yet. Try one from <Link className="text-brand hover:underline" to="/talk">Test call</Link>.</Empty>}
         </Panel>
       </div>
     </>

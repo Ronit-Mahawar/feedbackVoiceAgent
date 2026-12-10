@@ -1,10 +1,11 @@
 import { Link } from 'react-router'
-import { Empty, Panel, SeverityMark } from '@/components/bits'
+import { Empty, PageHeader, Panel, SeverityMark } from '@/components/bits'
 import { AccessProblem, Loading } from '@/components/layout'
 import { ScopeFilter, useScopeQuery } from '@/components/scope-filter'
 import { Badge } from '@/components/ui/badge'
 import { TicketStatus } from '@/components/ticket-status'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { localTime } from '@/lib/format'
 import { useApiQuery } from '@/lib/api'
 import type { Escalation, Scope } from '@/lib/types'
 
@@ -14,9 +15,12 @@ export function EscalationsPage() {
   if (isPending) return <Loading />
   if (error) return <AccessProblem error={error} />
 
+  const open = data.escalations.filter((e) => e.status === 'open').length
   return (
-    <Panel title="Escalations"
-      sub={<>Tickets for the support team, open and urgent first. <Badge variant="outline">Live</Badge> = the agent raised it on the call;{' '}
+    <>
+    <PageHeader title="Escalations" sub={`Tickets for your support team, open and urgent first. ${open} open.`} />
+    <Panel title="Tickets"
+      sub={<><Badge variant="outline">Live</Badge> = the agent raised it on the call;{' '}
         <Badge variant="outline">Post-call</Badge> = the agent missed a trigger and the check after the call raised it.</>}>
       <div className="mb-4"><ScopeFilter scope={data.scope} withVersion={false} /></div>
       {data.escalations.length ? (
@@ -31,15 +35,16 @@ export function EscalationsPage() {
               <TableCell><SeverityMark level={e.severity} /></TableCell>
               <TableCell><Badge variant="outline">{e.source === 'post_call' ? 'Post-call' : 'Live'}</Badge>
                 {e.trigger && <div className="text-xs text-muted-foreground">{e.trigger}</div>}</TableCell>
-              <TableCell className="whitespace-normal">{e.issue}</TableCell>
+              <TableCell className="min-w-72 whitespace-normal">{e.issue}</TableCell>
               <TableCell>{e.name}<div className="text-xs text-muted-foreground">{e.product}</div></TableCell>
               <TableCell className="text-muted-foreground">{e.phone}</TableCell>
-              <TableCell>{e.created_at.slice(0, 16)}</TableCell>
+              <TableCell>{localTime(e.created_at)}</TableCell>
               <TableCell><TicketStatus t={e} /></TableCell>
             </TableRow>
           ))}</TableBody>
         </Table>
       ) : <Empty>No escalations.</Empty>}
     </Panel>
+    </>
   )
 }

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router'
-import { Empty, Panel } from '@/components/bits'
+import { Empty, PageHeader, Panel } from '@/components/bits'
 import { AccessProblem, Loading } from '@/components/layout'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -30,6 +30,8 @@ export function CampaignsPage() {
   if (error) return <AccessProblem error={error} />
 
   return (
+    <>
+    <PageHeader title="Campaigns" sub="What your agent says, asks and escalates for each product line. Every save is a new version." />
     <div className="grid gap-6 lg:grid-cols-12">
       <Panel className="lg:col-span-8" title="Campaigns"
         sub="Each campaign says what the agent should learn about and when it should escalate. Every customer belongs to one campaign.">
@@ -72,5 +74,6 @@ export function CampaignsPage() {
         </form>
       </Panel>
     </div>
+    </>
   )
 }

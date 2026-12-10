@@ -44,7 +44,73 @@ def _scope(scope: dict | None, alias: str = "c") -> tuple[str, list]:
         if scope.get("version"):
             sql += f" AND {alias}.campaign_version = ?"
             args.append(scope["version"])
+    if scope.get("since") and alias == "c":  # a date range (D70): calls only, never campaign versions
+        sql += f" AND {alias}.created_at >= ?"
+        args.append(scope["since"])
     return sql, args
+
+
+def is_demo(conn) -> bool:
+    """Whether the sample data is loaded (one query; /api/me used to run the whole overview)."""
+    return _scalar(conn, "SELECT COUNT(*) FROM feedback WHERE model = 'demo'") > 0
+
+
+def setup_status(conn, owner: str) -> dict:
+    """What a workspace has set up so far, for the getting-started steps (D70). One query."""
+    row = conn.execute("""
+        SELECT (SELECT COUNT(*) FROM campaigns WHERE owner = ?),
+               (SELECT COUNT(*) FROM campaign_versions v JOIN campaigns k ON k.id = v.campaign_id
+                 WHERE k.owner = ? AND v.product IS NOT NULL),
+               (SELECT COUNT(*) FROM customers u JOIN campaigns k ON k.id = u.campaign_id
+                 WHERE k.owner = ? AND u.consented = 1),
+               (SELECT COUNT(*) FROM calls c JOIN campaigns k ON k.id = c.campaign_id WHERE k.owner = ?)""",
+                       (owner, owner, owner, owner)).fetchone()
+    return {"campaigns": row[0], "product_info": row[1] > 0, "customers": row[2], "calls": row[3]}
+
+
+def search_calls(conn, scope: dict | None = None, *, outcome: str | None = None, sentiment: str | None = None,
+                 status: str | None = None, text: str | None = None, limit: int = 50, offset: int = 0) -> dict:
+    """The Calls page (D70): filtered, newest first, one page at a time, with the total count."""
+    w, a = _scope(scope)
+    if outcome:
+        w += " AND c.outcome = ?"
+        a.append(outcome)
+    if sentiment:
+        w += " AND f.overall_sentiment = ?"
+        a.append(sentiment)
+    if status:
+        w += " AND c.extraction_status = ?"
+        a.append(status)
+    if text:
+        w += " AND (LOWER(cu.name) LIKE ? OR cu.phone LIKE ? OR LOWER(COALESCE(cu.product, '')) LIKE ?" \
+             " OR LOWER(COALESCE(f.summary, '')) LIKE ?)"
+        like = f"%{text.lower()}%"
+        a += [like, f"%{text}%", like, like]
+    base = f"""FROM calls c JOIN customers cu ON cu.id = c.customer_id
+               LEFT JOIN feedback f ON f.call_id = c.id WHERE {w}"""
+    total = _scalar(conn, f"SELECT COUNT(*) {base}", *a)
+    rows = conn.execute(f"""
+        SELECT c.id, c.created_at, c.channel, c.duration_s, c.outcome, c.callback_time, c.customer_id,
+               c.extraction_status, c.extraction_error, c.campaign_id, c.campaign_version,
+               cu.name, cu.phone, cu.product, f.overall_sentiment, f.overall_rating, f.summary,
+               f.follow_up_needed, f.feedback_depth, f.topics
+        {base} ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?""", (*a, limit, offset)).fetchall()
+    calls = []
+    for r in rows:
+        r = dict(r, outcome_label=OUTCOME_LABELS.get(r["outcome"], r["outcome"] or "-"))
+        r["topics"] = json.loads(r["topics"]) if r.get("topics") else []
+        calls.append(r)
+    return {"calls": calls, "total": total}
+
+
+def calls_per_day(conn, scope: dict | None = None) -> list[dict]:
+    """Calls, and calls with feedback, per day (D70), for the overview's trend chart."""
+    w, a = _scope(scope)
+    return [dict(r) for r in conn.execute(f"""
+        SELECT substr(c.created_at, 1, 10) AS day, COUNT(*) AS calls,
+               SUM(CASE WHEN f.feedback_depth IS NOT NULL AND f.feedback_depth != 'none' THEN 1 ELSE 0 END) AS feedback
+        FROM calls c LEFT JOIN feedback f ON f.call_id = c.id WHERE {w}
+        GROUP BY substr(c.created_at, 1, 10) ORDER BY day""", a)]
 
 
 def topic_labels(conn, scope: dict | None = None) -> dict:

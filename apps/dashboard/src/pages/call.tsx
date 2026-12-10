@@ -1,7 +1,9 @@
 import { Fragment } from 'react'
 import { Link, useParams } from 'react-router'
-import { Empty, Panel, Quote, SectionTitle, SentimentChip, SeverityMark } from '@/components/bits'
-import { duration, label, plural } from '@/lib/format'
+import { Empty, PageHeader, Panel, Quote, SectionTitle, SentimentChip, SeverityMark } from '@/components/bits'
+import { CallTimeline, ExtractionFailed, RecordingPlayer } from '@/components/call-extras'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { duration, label, localTime, plural } from '@/lib/format'
 import { AccessProblem, Loading } from '@/components/layout'
 import { TicketStatus } from '@/components/ticket-status'
 import { Badge } from '@/components/ui/badge'
@@ -27,21 +29,31 @@ export function CallPage() {
 
   return (
     <>
-      <Link to="/" className="text-sm text-brand hover:underline">← All calls</Link>
-      <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1">
-        <h1 className="font-heading text-3xl">{call.name}</h1>
-        <span className="text-sm text-muted-foreground">{call.product}</span>
-        <span className="text-sm text-muted-foreground">{call.created_at} · {call.channel} · {duration(call.duration_s)}</span>
-        {call.cv && (
-          <span className="text-sm text-muted-foreground">
-            Campaign: <Link className="text-brand hover:underline" to={`/campaigns/${call.cv.campaign_id}`}>{call.cv.name}</Link> v{call.cv.version}
-          </span>
-        )}
-        <span className="text-sm">Outcome: <strong>{call.outcome_label}</strong>{call.callback_time && ` · call back ${call.callback_time}`}</span>
-      </div>
+      <PageHeader
+        back={<Link to="/calls" className="text-sm text-brand hover:underline">← All calls</Link>}
+        title={call.name}
+        sub={<>
+          {call.product} · {localTime(call.created_at)} · {call.channel === 'webrtc' ? 'browser' : call.channel} · {duration(call.duration_s)}
+          {call.cv && <> · <Link className="text-brand hover:underline" to={`/campaigns/${call.cv.campaign_id}`}>{call.cv.name}</Link> v{call.cv.version}</>}
+        </>}
+        actions={<Badge variant="outline" className="text-sm">{call.outcome_label}{call.callback_time && ` · call back ${call.callback_time}`}</Badge>}
+      />
+
+      {call.extraction_status === 'failed' && <ExtractionFailed callId={call.id} error={call.extraction_error} />}
+
+      {call.has_audio && (
+        <Panel title="Recording"><RecordingPlayer callId={call.id} /></Panel>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-12">
-        <Panel className="lg:col-span-7" title="Transcript" sub="As spoken; system events in grey">
+        <Panel className="lg:col-span-7" title="Conversation" sub="What was said, or every step with its timing">
+          <Tabs defaultValue="transcript">
+            <TabsList>
+              <TabsTrigger value="transcript">Transcript</TabsTrigger>
+              <TabsTrigger value="timeline" disabled={!call.has_events}>Step by step</TabsTrigger>
+            </TabsList>
+            <TabsContent value="timeline">{call.has_events && <CallTimeline callId={call.id} />}</TabsContent>
+            <TabsContent value="transcript">
           {call.turns.length ? (
             <div className="space-y-2">
               {call.turns.map((t, i) => (
@@ -60,10 +72,12 @@ export function CallPage() {
               ))}
             </div>
           ) : <Empty>Nothing was said on this call.</Empty>}
+            </TabsContent>
+          </Tabs>
         </Panel>
 
         <Panel className="lg:col-span-5" title="Extracted feedback"
-          sub={fb ? <>{fb.model} · {fb.extracted_at}{fb.dropped_quotes > 0 && ` · ${plural(fb.dropped_quotes, 'unverifiable quote')} removed`}</>
+          sub={fb ? <>{fb.model} · {localTime(fb.extracted_at)}{fb.dropped_quotes > 0 && ` · ${plural(fb.dropped_quotes, 'unverifiable quote')} removed`}</>
             : `Extraction ${call.extraction_status}`}>
           {fb ? (
             <>
@@ -113,7 +127,9 @@ export function CallPage() {
                 <ul className="list-disc space-y-1 pl-5 text-sm">{fb.suggestions.map((s, k) => <li key={k}>{s}</li>)}</ul>
               </>}
             </>
-          ) : <Empty>{call.extraction_error || 'No feedback extracted for this call.'}</Empty>}
+          ) : <Empty>{call.extraction_status === 'failed' ? 'Not extracted yet: see the message above.'
+            : call.extraction_status === 'skipped' ? 'No conversation to extract (the customer gave no feedback).'
+            : 'No feedback extracted for this call.'}</Empty>}
 
           {call.escalations.length > 0 && <>
             <SectionTitle>Escalations</SectionTitle>

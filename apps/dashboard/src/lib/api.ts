@@ -62,6 +62,27 @@ export function useApi() {
   )
 }
 
+/** A file from the API (CSV export, a call's recording) as a blob, with the login token (D70). */
+export function useApiBlob() {
+  const { getToken } = useAuth()
+  return useCallback(async (path: string): Promise<Blob> => {
+    const token = await getToken()
+    const res = await fetch(BASE + path, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+    if (!res.ok) throw await toError(res)
+    return res.blob()
+  }, [getToken])
+}
+
+/** Saves a blob as a file in the browser's downloads. */
+export function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const a = Object.assign(document.createElement('a'), { href: url, download: filename })
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 export function useApiQuery<T>(path: string) {
   const api = useApi()
   return useQuery({ queryKey: [path], queryFn: () => api<T>(path) })

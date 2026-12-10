@@ -13,7 +13,7 @@ def mate():
 
 
 def _owner_ids(api, h):
-    calls = api.get("/api/calls", headers=h).json()
+    calls = api.get("/api/calls", headers=h).json()["calls"]
     tickets = api.get("/api/escalations", headers=h).json()["escalations"]
     customers = api.get("/api/customers", headers=h).json()["customers"]
     campaigns = api.get("/api/campaigns", headers=h).json()
@@ -24,7 +24,7 @@ def test_a_new_workspace_starts_empty(api, h, mate):
     assert api.get("/api/me", headers=mate).json()["has_campaigns"] is False
     ov = api.get("/api/overview", headers=mate).json()
     assert ov["overview"]["calls"] == 0 and ov["calls"] == [] and ov["open_issues"] == []
-    assert api.get("/api/calls", headers=mate).json() == []
+    assert api.get("/api/calls", headers=mate).json()["calls"] == []
     assert api.get("/api/escalations", headers=mate).json()["escalations"] == []
     assert api.get("/api/campaigns", headers=mate).json() == []
     assert api.get("/api/customers", headers=mate).json()["customers"] == []
@@ -43,7 +43,7 @@ def test_someone_elses_ids_look_like_they_dont_exist(api, h, mate):
     assert api.patch(f"/api/customers/{customer}", json={"consented": False}, headers=mate).status_code == 404
     assert api.post("/api/talk/start", json={"customer_id": customer}, headers=mate).status_code == 404
     # a filter on someone else's campaign shows nothing, not their data
-    assert api.get(f"/api/calls?campaign={campaign}", headers=mate).json() == []
+    assert api.get(f"/api/calls?campaign={campaign}", headers=mate).json()["calls"] == []
     # nothing changed for the owner
     t = next(e for e in api.get("/api/escalations", headers=h).json()["escalations"] if e["ticket"] == ticket)
     assert t["status"] == "open"

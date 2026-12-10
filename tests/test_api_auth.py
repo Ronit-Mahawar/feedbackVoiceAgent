@@ -74,7 +74,10 @@ def code(r):
 def test_allowed_email_gets_in(api):
     r = get(api, "/api/me", token())
     assert r.status_code == 200
-    assert r.json() == {"id": "user_1", "email": "owner@example.com", "is_demo": True, "has_campaigns": True}
+    me = r.json()
+    assert {k: me[k] for k in ("id", "email", "is_demo", "has_campaigns")} == {
+        "id": "user_1", "email": "owner@example.com", "is_demo": True, "has_campaigns": True}
+    assert me["setup"]["campaigns"] == 1 and me["setup"]["calls"] > 0  # getting-started steps (D70)
 
 
 @pytest.mark.parametrize("tok, status, why", [
@@ -137,7 +140,7 @@ def test_overview_has_everything_the_page_shows(api, h):
 
 
 def test_call_detail_has_campaign_and_latency(api, h):
-    call_id = api.get("/api/calls", headers=h).json()[0]["id"]
+    call_id = api.get("/api/calls", headers=h).json()["calls"][0]["id"]
     d = api.get(f"/api/calls/{call_id}", headers=h).json()
     assert d["id"] == call_id and "turns" in d and "cv" in d and "latency" in d
     assert api.get("/api/calls/nope", headers=h).status_code == 404

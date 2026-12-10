@@ -10,14 +10,18 @@ API:    /api/...  same queries and actions as the pages, behind a Clerk login + 
 
 The overview, escalations and API take ?campaign=<id>&version=<n> to narrow to one campaign.
 """
+import csv
+import io
 import json
+import re
 import secrets
 import statistics
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -94,12 +98,26 @@ def topic_rows(topics: list[dict]) -> tuple[list[dict], int]:
     return topics, side
 
 
-def get_scope(conn, campaign: str | None, version: int | None, owner: str | None = None) -> dict:
+RANGES = (7, 30, 90)  # days the dashboard offers (D70); anything else means all time
+
+
+def since_of(days: int | None) -> str | None:
+    """?days=7|30|90 as the earliest created_at to include (UTC, like datetime('now'))."""
+    if days not in RANGES:
+        return None
+    start = datetime.now(timezone.utc) - timedelta(days=days)
+    return start.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_scope(conn, campaign: str | None, version: int | None, owner: str | None = None,
+              days: int | None = None) -> dict:
     """Validated ?campaign=&version= filter; unknown values fall back to 'all'. With an owner
     (the JSON API, D53), only that workspace's campaigns are known and every query is limited
-    to them."""
+    to them. `days` (7, 30 or 90) keeps only that many recent days of calls (D70)."""
     known = {c["id"]: c for c in db.list_campaigns(conn, owner)}
     base = {"owner": owner} if owner is not None else {}
+    if since_of(days):
+        base.update({"since": since_of(days), "days": days})
     if not campaign or campaign not in known:
         return {**base, "campaign": None, "version": None, "campaigns": list(known.values()), "versions": []}
     versions = db.campaign_versions(conn, campaign)
@@ -384,28 +402,84 @@ def _own_ticket(conn, ticket: str, owner: str) -> dict:
 @api.get("/me")
 def api_me(user: dict = Depends(require_user)):
     with connect() as conn:
-        has_campaigns = bool(db.list_campaigns(conn, user["email"]))
-        return {**user, "is_demo": q.overview(conn)["is_demo"], "has_campaigns": has_campaigns}
+        setup = q.setup_status(conn, user["email"])
+        # is_demo is one query now; it used to run the whole overview on every page load (D70)
+        return {**user, "is_demo": q.is_demo(conn), "has_campaigns": setup["campaigns"] > 0, "setup": setup}
 
 
 @api.get("/overview")
-def api_overview(campaign: str | None = None, version: int | None = None, owner: str = Depends(owner_of)):
+def api_overview(campaign: str | None = None, version: int | None = None, days: int | None = None,
+                 owner: str = Depends(owner_of)):
     with connect() as conn:
-        scope = get_scope(conn, campaign, version, owner)
+        scope = get_scope(conn, campaign, version, owner, days)
         ov = q.overview(conn, scope)
         topics, _ = topic_rows(q.topic_sentiment(conn, scope))
         return {"overview": ov, "scope": scope, "sentiment_parts": sentiment_bar(ov),
                 "outcomes": q.outcomes(conn, scope), "topics": topics,
                 "issue_categories": q.issue_categories(conn, scope),
-                "open_issues": q.open_issues(conn, scope=scope), "calls": q.recent_calls(conn, 50, scope),
-                "callbacks": q.callbacks(conn, scope)}
+                "open_issues": q.open_issues(conn, scope=scope), "calls": q.recent_calls(conn, 10, scope),
+                "callbacks": q.callbacks(conn, scope), "per_day": q.calls_per_day(conn, scope)}
+
+
+def _call_filters(conn, owner, campaign, version, days, outcome, sentiment, status, search):
+    scope = get_scope(conn, campaign, version, owner, days)
+    return scope, {"outcome": outcome or None, "sentiment": sentiment or None, "status": status or None,
+                   "text": (search or "").strip()[:80] or None}
+
+
+def _with_missed(conn, calls: list[dict]) -> list[dict]:
+    """Each call's missed must-ask topics (D69), looking up each campaign version once."""
+    versions: dict = {}
+    for c in calls:
+        key = (c.get("campaign_id"), c.get("campaign_version"))
+        if key not in versions:
+            versions[key] = db.get_campaign_version(conn, *key) if key[0] else None
+        fb = {"feedback_depth": c.get("feedback_depth"), "topics": c.get("topics")} if c.get("feedback_depth") else None
+        c["missed_must_ask"] = cmp.missed_must_ask(versions[key], fb)
+    return calls
 
 
 @api.get("/calls")
-def api_calls(limit: int = 100, campaign: str | None = None, version: int | None = None,
-              owner: str = Depends(owner_of)):
+def api_calls(campaign: str | None = None, version: int | None = None, days: int | None = None,
+              outcome: str | None = None, sentiment: str | None = None, status: str | None = None,
+              search: str | None = None, page: int = 1, per_page: int = 25, owner: str = Depends(owner_of)):
+    """The Calls page (D70): filters, search, paging."""
+    per_page = max(1, min(per_page, 100))
     with connect() as conn:
-        return q.recent_calls(conn, min(limit, 500), get_scope(conn, campaign, version, owner))
+        scope, f = _call_filters(conn, owner, campaign, version, days, outcome, sentiment, status, search)
+        found = q.search_calls(conn, scope, **f, limit=per_page, offset=(max(page, 1) - 1) * per_page)
+        _with_missed(conn, found["calls"])
+    return {**found, "page": max(page, 1), "per_page": per_page, "scope": scope,
+            "outcomes": q.OUTCOME_LABELS, "ranges": list(RANGES)}
+
+
+EXPORT_COLUMNS = ["id", "created_at", "name", "phone", "product", "campaign_id", "campaign_version", "channel",
+                  "duration_s", "outcome_label", "overall_sentiment", "overall_rating", "summary",
+                  "follow_up_needed", "extraction_status", "missed_must_ask"]
+
+
+def _csv_cell(value) -> str:
+    """Text for a spreadsheet cell. A leading =, +, - or @ makes Excel run it as a formula, and
+    summaries quote what customers said, so those get a leading apostrophe."""
+    text = "; ".join(value) if isinstance(value, list) else "" if value is None else str(value)
+    return "'" + text if re.match(r"^[=+\-@]", text) else text
+
+
+@api.get("/calls/export")
+def api_calls_export(campaign: str | None = None, version: int | None = None, days: int | None = None,
+                     outcome: str | None = None, sentiment: str | None = None, status: str | None = None,
+                     search: str | None = None, owner: str = Depends(owner_of)):
+    """The Calls page's current filters as a CSV, up to 5,000 calls (D70)."""
+    with connect() as conn:
+        scope, f = _call_filters(conn, owner, campaign, version, days, outcome, sentiment, status, search)
+        calls = _with_missed(conn, q.search_calls(conn, scope, **f, limit=5000, offset=0)["calls"])
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(EXPORT_COLUMNS)
+    for c in calls:
+        w.writerow([_csv_cell(c.get(k)) for k in EXPORT_COLUMNS])
+    return Response(out.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="calls.csv"'})
 
 
 @api.get("/calls/{call_id}")
@@ -417,7 +491,63 @@ def api_call(call_id: str, owner: str = Depends(owner_of)):
               if call.get("campaign_id") else None)
     # Must-ask topics this call's feedback says nothing about (D69).
     return {**call, "cv": cv, "latency": latency_stats(call),
-            "missed_must_ask": cmp.missed_must_ask(cv, call.get("feedback"))}
+            "missed_must_ask": cmp.missed_must_ask(cv, call.get("feedback")),
+            # What's saved on this machine for the call (D63, D66): on Pipecat Cloud there's none.
+            "has_audio": _call_file(call_id, "audio.wav") is not None,
+            "has_events": _call_file(call_id, "events.jsonl") is not None}
+
+
+CALL_ID = re.compile(r"^[0-9]{8}-[0-9]{6}(-[0-9a-f]{4})?$")  # how CallLog names a call (agent/bot.py)
+
+
+def _call_file(call_id: str, name: str) -> Path | None:
+    """A file from calls/<id>/, if the call id has the shape CallLog gives it and the file exists."""
+    if not CALL_ID.match(call_id):
+        return None
+    f = ROOT / "calls" / call_id / name
+    return f if f.is_file() else None
+
+
+@api.get("/calls/{call_id}/audio")
+def api_call_audio(call_id: str, owner: str = Depends(owner_of)):
+    """The call's recording (D63): customer left, agent right."""
+    with connect() as conn:
+        _own_call(conn, call_id, owner)
+    f = _call_file(call_id, "audio.wav")
+    if f is None:
+        raise HTTPException(404, "No recording for this call")
+    return FileResponse(f, media_type="audio/wav")
+
+
+@api.get("/calls/{call_id}/events")
+def api_call_events(call_id: str, owner: str = Depends(owner_of)):
+    """Every step of the call (D66), and where the recording starts on the same clock."""
+    with connect() as conn:
+        _own_call(conn, call_id, owner)
+    f = _call_file(call_id, "events.jsonl")
+    if f is None:
+        raise HTTPException(404, "No timeline for this call")
+    events = [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+    audio = _call_file(call_id, "audio.json")
+    latency = _call_file(call_id, "latency.jsonl")
+    return {"events": events,
+            "audio_starts_at": json.loads(audio.read_text()).get("starts_at_t") if audio else None,
+            "latency": [json.loads(x) for x in latency.read_text().splitlines() if x.strip()] if latency else []}
+
+
+@api.post("/calls/{call_id}/extract")
+def api_call_extract(call_id: str, owner: str = Depends(owner_of)):
+    """Run the post-call extraction again, e.g. after a provider outage (D70)."""
+    from extraction.ingest import reextract_from_db
+    with connect() as conn:
+        _own_call(conn, call_id, owner)
+        status = conn.execute("SELECT extraction_status FROM calls WHERE id = ?", (call_id,)).fetchone()[0]
+    if status not in ("failed", "pending"):
+        raise HTTPException(409, f"This call's extraction is {status}; only failed or pending ones are retried.")
+    result = reextract_from_db(call_id)
+    if result.get("status") == "failed":
+        raise HTTPException(502, {"code": "extraction_failed", "message": str(result.get("error", ""))[:300]})
+    return result
 
 
 @api.get("/escalations")

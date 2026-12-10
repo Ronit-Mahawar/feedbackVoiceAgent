@@ -59,7 +59,7 @@ def test_pages_render(demo):
     assert page.status_code == 200
     assert "Demo data." in page.text and "What customers talk about" in page.text
     assert 'class="active"' in page.text  # nav highlight survives template inheritance
-    calls = demo.get("/api/calls").json()
+    calls = demo.get("/api/calls").json()["calls"]  # paged since D70
     detail = demo.get(f"/calls/{calls[0]['id']}")
     assert detail.status_code == 200 and "Transcript" in detail.text
     assert demo.get("/escalations").status_code == 200
@@ -107,7 +107,7 @@ def test_latency_panel_reads_voice_logs(demo, tmp_path, monkeypatch):
     import json
 
     import web.app as webapp
-    call_id = demo.get("/api/calls").json()[0]["id"]
+    call_id = demo.get("/api/calls").json()["calls"][0]["id"]
     (tmp_path / call_id).mkdir()
     (tmp_path / call_id / "latency.jsonl").write_text(
         "\n".join(json.dumps({"t": i, "total_ms": ms}) for i, ms in enumerate([700, 900, 800, 2100])))

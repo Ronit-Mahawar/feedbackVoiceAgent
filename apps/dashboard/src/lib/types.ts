@@ -2,7 +2,11 @@
 
 export type Sentiment = 'positive' | 'negative' | 'neutral' | 'mixed' | 'unknown' | null
 
-export interface Me { id: string; email: string; is_demo: boolean; has_campaigns: boolean }
+export interface Me {
+  id: string; email: string; is_demo: boolean; has_campaigns: boolean
+  /** What the workspace has set up, for the getting-started steps (D70). */
+  setup: { campaigns: number; product_info: boolean; customers: number; calls: number }
+}
 
 export interface CampaignVersionSummary { version: number; created_at: string; calls: number }
 
@@ -43,6 +47,29 @@ export interface CallRow {
   overall_sentiment: Sentiment
   overall_rating: number | null
   summary: string | null
+  extraction_error?: string | null
+  phone?: string
+  campaign_id?: string | null
+  campaign_version?: number | null
+  follow_up_needed?: boolean | null
+  missed_must_ask?: string[]
+}
+
+/** The Calls page (D70). */
+export interface CallsResponse {
+  calls: CallRow[]
+  total: number
+  page: number
+  per_page: number
+  scope: Scope
+  outcomes: Record<string, string>
+}
+
+export interface CallEvent { t: number; kind: string; [key: string]: unknown }
+export interface CallEvents {
+  events: CallEvent[]
+  audio_starts_at: number | null
+  latency: { t: number; total_ms: number; parts_ms?: Record<string, number> }[]
 }
 
 export interface OverviewResponse {
@@ -61,6 +88,7 @@ export interface OverviewResponse {
   }[]
   calls: CallRow[]
   callbacks: { call_id: string; created_at: string; callback_time: string; name: string; phone: string }[]
+  per_day: { day: string; calls: number; feedback: number }[]
 }
 
 export interface Escalation {
@@ -119,6 +147,9 @@ export interface CallDetail extends CallRow {
   latency: { n: number; median: number; p90: number; max: number } | null
   /** Must-ask topics this call's extracted feedback says nothing about (D69). */
   missed_must_ask?: string[]
+  /** Saved on this machine (D63, D66); calls made on Pipecat Cloud have neither. */
+  has_audio?: boolean
+  has_events?: boolean
   feedback: null | {
     model: string
     extracted_at: string
