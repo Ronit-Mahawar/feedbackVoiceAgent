@@ -25,10 +25,11 @@ from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from call import TOOLS, CallState, NotCallable, load_campaign, load_customer, run_tool, tools_for  # noqa: E402
+import campaigns as cmp  # noqa: E402
 import guards  # noqa: E402
 import language as lang  # noqa: E402
 import llm_provider  # noqa: E402
-from prompts import (CALL_CONNECTED, EMPTY_TURN_RESUME, IDLE_NUDGE, TIME_UP,  # noqa: E402
+from prompts import (CALL_CONNECTED, EMPTY_TURN_RESUME, IDLE_NUDGE, time_up,  # noqa: E402
                      build_system_prompt, opener)
 from services import check_env, make_llm, make_stt, make_tts, warm_up_llm  # noqa: E402
 from reply_filters import EmptyReplyGuard, ThinkFilter  # noqa: E402
@@ -36,6 +37,7 @@ from system_notes import SystemNoteFilter  # noqa: E402
 from goodbye import looks_like_goodbye  # noqa: E402
 from interruptions import StopWordsUserTurnStartStrategy  # noqa: E402
 from smart_turn import StrictSmartTurn, TranscriptTurnStop  # noqa: E402
+from call_events import CallEventRecorder  # noqa: E402
 
 from extraction.ingest import ingest_call  # noqa: E402  (ROOT is on sys.path via call.py)
 
@@ -72,10 +74,13 @@ load_dotenv(ROOT / ".env", override=True)
 
 IDLE_SECS = 10          # silence before we check "are you still there?"
 GOODBYE_WAIT_SECS = 3   # after a goodbye spoken without end_call, silence this long hangs up (D35)
-SOFT_LIMIT_SECS = 240   # nudge the agent to wrap up
-HARD_LIMIT_SECS = 360   # end no matter what
+# The call's soft limit (nudge the agent to wrap up) and hard limit (end no matter what) come
+# from the campaign's call length (campaigns.LENGTHS, D68): 240/360 s standard, 120/180 s short.
 INTERRUPT_MIN_WORDS = 2  # non-backchannel words to cut the agent off; stop words need one (D38, D40, D58)
 INTERRUPT_VOICE_SECS = float(os.getenv("INTERRUPT_VOICE_SECS", "0.8"))  # or this long talking over it (D58)
+GOODBYE_CONFIRM_SECS = float(os.getenv("GOODBYE_CONFIRM_SECS", "2.0"))  # end_call can be called off this long (D65)
+GOODBYE_CALLED_OFF = ("[The customer kept talking while you were saying goodbye, so the call did not end. "
+                      "Listen to what they say now and respond to it; don't say goodbye again until they're done.]")
 RECORD_AUDIO = os.getenv("RECORD_AUDIO", "1") != "0"  # calls/<id>/audio.wav, to debug what VAD/STT heard (D63)
 RECORD_RATE = 16000     # what VAD and STT get; the agent's 24 kHz voice is resampled down to match
 
@@ -252,9 +257,14 @@ class GuardProcessor(FrameProcessor):
 async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str = "webrtc"):
     log = CallLog()
     cv = load_campaign(customer)  # fixed for the whole call (D37)
+    # How the agent comes across, as the campaign set it (D68): voice, its gender's Hindi verb
+    # forms, starting language and call length. Versions from before D68 get the old behaviour.
+    agent, length = cmp.agent_of(cv), cmp.length_of(cv)
     state = CallState(customer=customer, campaign_id=cv["campaign_id"], campaign_version=cv["version"],
-                      language=lang.start_language(customer))
-    stt, tts = make_stt(), make_tts()
+                      language=lang.start_language(customer, cv), gender=agent["gender"],
+                      wrap_at=length["wrap_at"], end_at=length["end_at"],
+                      must_ask=[t["name"] for t in cmp.must_ask(cv)])
+    stt, tts = make_stt(), make_tts(sarvam_voice=agent["voice"])
     system_prompt = build_system_prompt(customer, cv)
     llm = make_llm(system_prompt)
     warm_tasks: list[asyncio.Task] = []
@@ -263,10 +273,15 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     # message); the scripted opener is then appended as the agent's first turn (D18).
     context = LLMContext(messages=[{"role": "user", "content": CALL_CONNECTED}],
                          tools=tool_schemas(cv, state.language))
+    output = transport.output()
+    # Every step of the call, timestamped, in events.jsonl; evals/call_report.py prints it (D66).
+    events = CallEventRecorder(log.dir / "events.jsonl", log.started, stt=stt, llm=llm, tts=tts, output=output)
+
     def _turn_score(probability: float, finished: bool):  # tuning data for D57
         with open(log.dir / "turns.jsonl", "a") as f:
             f.write(json.dumps({"t": round(time.time() - log.started, 2), "probability": round(probability, 3),
                                 "finished": finished}) + "\n")
+        events.write("score", probability=round(probability, 3), finished=finished)
 
     turn_params = user_params(on_score=_turn_score)
     turn_start = turn_params.user_turn_strategies.start[0]  # .close() makes the goodbye uninterruptible (D43)
@@ -286,7 +301,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     recorder = (AudioBufferProcessor(sample_rate=RECORD_RATE, num_channels=2, auto_start_recording=True)
                 if RECORD_AUDIO else None)
     pipeline = Pipeline([transport.input(), stt, tracker, user_agg, *guard, llm, ThinkFilter(), SystemNoteFilter(),
-                         EmptyReplyGuard(state, context), tts, transport.output(),
+                         EmptyReplyGuard(state, context), tts, output,
                          *([recorder] if recorder else []), assistant_agg])
 
     if recorder:
@@ -307,7 +322,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     latency = UserBotLatencyObserver()
     worker = PipelineWorker(pipeline,
                             params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-                            observers=[latency],
+                            observers=[latency, events],
                             # Default is CONTINUE: a dead STT/TTS leaves the customer talking to
                             # silence. On a real call it's better to hang up and retry later (Bug 5).
                             processor_unusable_policy=ProcessorUnusablePolicy.END)
@@ -321,13 +336,37 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         if params.function_name == "end_call":
             if state.language == lang.HINGLISH and lang.detect(state.goodbye) == lang.ENGLISH:
                 logger.warning(f"English goodbye in a Hinglish call (D54): {state.goodbye!r}")
-            # Don't run the LLM again; speak the goodbye, then end once audio has flushed.
+            # Don't run the LLM again; speak the goodbye. For GOODBYE_CONFIRM_SECS the customer can
+            # still call it off by talking on (D65); then it's spoken in full and the call ends.
             await params.result_callback(result, properties=FunctionCallResultProperties(run_llm=False))
-            turn_start.close()  # the goodbye is always spoken in full, then the call ends (D43)
+            turn_start.confirm_goodbye()
             await params.llm.push_frame(TTSSpeakFrame(state.goodbye))
-            await params.llm.push_frame(EndWorkerFrame(reason=state.outcome))
+            hang_up_pending["task"] = asyncio.create_task(_end_after_goodbye(state.outcome))
         else:
             await params.result_callback(result)
+
+    hang_up_pending: dict[str, asyncio.Task | None] = {"task": None}
+
+    async def _end_after_goodbye(reason: str):
+        await asyncio.sleep(GOODBYE_CONFIRM_SECS)
+        hang_up_pending["task"] = None
+        turn_start.close()  # from here the goodbye is always spoken in full, then the call ends (D43)
+        # Queued behind the goodbye's audio, so the worker ends once it has played.
+        await worker.queue_frames([EndWorkerFrame(reason=reason)])
+
+    async def _call_off_goodbye():
+        """They kept talking over an end_call goodbye (D65): the call goes on."""
+        task, hang_up_pending["task"] = hang_up_pending["task"], None
+        task.cancel()
+        turn_start.confirm_goodbye(False)
+        logger.info(f"👋 customer talked over the goodbye; call continues: {state.goodbye!r}")
+        state.ended, state.outcome, state.goodbye, state.ended_by = False, None, None, None
+        state.goodbyes_called_off += 1
+        events.write("note", text="customer talked over the goodbye: hang-up called off (D65)")
+        # Hear them out: no wrap or end guard on this answer or the next (guards.check).
+        answers = guards.count_answers(_message_text(m) for m in context.get_messages() if _message_text(m))
+        state.wrap_not_before = answers + 2
+        context.add_message({"role": "developer", "content": GOODBYE_CALLED_OFF})
 
     for t in TOOLS:
         llm.register_function(t["name"], handle_tool)
@@ -337,6 +376,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
             return
         state.ended, state.outcome, state.goodbye = True, outcome, goodbye
         state.ended_by = outcome
+        events.write("note", text=f"hanging up: {outcome}")
         turn_start.close()  # D43
         await worker.queue_frames([TTSSpeakFrame(goodbye), EndFrame()])
 
@@ -351,18 +391,21 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
             await worker.queue_frames([LLMMessagesAppendFrame(
                 messages=[{"role": "developer", "content": IDLE_NUDGE}], run_llm=True)])
         else:
-            await hang_up(lang.NO_RESPONSE_GOODBYE[state.language], "no_response")
+            await hang_up(lang.no_response_goodbye(state.language, state.gender), "no_response")
 
     @user_agg.event_handler("on_user_turn_stopped")
-    async def _on_user_spoke(_agg, *_args):
+    async def _on_user_spoke(_agg, *args):
         nonlocal idle_count
         idle_count = 0
+        strategy, message = (list(args) + [None, None])[:2]
+        events.write("turn_stop", by=type(strategy).__name__ if strategy else None,
+                     text=getattr(message, "content", None))
 
     async def call_timer():
-        await asyncio.sleep(SOFT_LIMIT_SECS)
+        await asyncio.sleep(length["soft_secs"])
         await worker.queue_frames([LLMMessagesAppendFrame(
-            messages=[{"role": "developer", "content": TIME_UP}], run_llm=False)])
-        await asyncio.sleep(HARD_LIMIT_SECS - SOFT_LIMIT_SECS)
+            messages=[{"role": "developer", "content": time_up(cv)}], run_llm=False)])
+        await asyncio.sleep(length["hard_secs"] - length["soft_secs"])
         await hang_up(lang.TIME_LIMIT_GOODBYE[state.language], "time_limit")
 
     timer: asyncio.Task | None = None
@@ -410,10 +453,14 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         # The goodbye was already spoken, so end without saying anything more.
         state.ended, state.outcome, state.goodbye = True, "completed", text
         state.ended_by = "goodbye_detector"
+        events.write("note", text="goodbye spoken without end_call: hanging up (D35)")
         await worker.queue_frames([EndFrame()])
 
     @user_agg.event_handler("on_user_turn_started")
-    async def _on_user_started(_agg, *_args):
+    async def _on_user_started(_agg, *args):
+        events.write("turn_start", by=type(args[0]).__name__ if args else None)
+        if hang_up_pending["task"] and not hang_up_pending["task"].done():
+            await _call_off_goodbye()
         if goodbye_wait and not goodbye_wait.done():
             goodbye_wait.cancel()  # they're still talking: carry on with the call
             logger.info("Customer spoke after the goodbye; call continues")
@@ -423,6 +470,8 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
             timer.cancel()
         if goodbye_wait:
             goodbye_wait.cancel()
+        if hang_up_pending["task"]:
+            hang_up_pending["task"].cancel()  # they hung up during the goodbye
         if not log.dir.joinpath("transcript.json").exists():
             log.transcript(context, state, channel)
             ingest_tasks.append(asyncio.create_task(_ingest(log.dir)))

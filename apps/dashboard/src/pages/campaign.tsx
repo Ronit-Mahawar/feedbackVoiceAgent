@@ -12,20 +12,32 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { useApiMutation, useApiQuery } from '@/lib/api'
-import type { CampaignDetail, Topic, Trigger } from '@/lib/types'
+import type { AgentSettings, CampaignDetail, Faq, Issue, Product, Topic, Trigger } from '@/lib/types'
 
-interface Draft { company: string; agent_name: string; topics: Topic[]; triggers: Trigger[] }
+interface Draft {
+  company: string; agent_name: string; topics: Topic[]; triggers: Trigger[]; product: Product; agent: AgentSettings
+}
 
 /** Fixed slots like the Jinja form: empty rows are dropped by the API (campaigns.validate). */
 function toDraft(c: CampaignDetail): Draft {
   const pad = <T,>(xs: T[], n: number, blank: () => T) => [...xs, ...Array.from({ length: Math.max(0, n - xs.length) }, blank)]
+  const p = c.current.product ?? { description: '', issues: [], faqs: [], never: [] }
   return {
     company: c.current.company,
     agent_name: c.current.agent_name,
     topics: pad(c.current.topics, c.limits.topics, () => ({ id: '', name: '', learn: '' })),
     triggers: pad(c.current.triggers, c.limits.triggers, () => ({ id: '', when: '', severity: 'normal' })),
+    product: {
+      description: p.description,
+      issues: pad(p.issues, c.limits.product.issues, () => ({ issue: '', reply: '' })),
+      faqs: pad(p.faqs, c.limits.product.faqs, () => ({ q: '', a: '' })),
+      never: pad(p.never, c.limits.product.never, () => ''),
+    },
+    agent: c.current.agent ?? { gender: 'male', voice: 'shubh', tone: 'warm', language: 'customer', length: 'standard' },
   }
 }
+
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
 export function CampaignPage() {
   const { id = '' } = useParams()
@@ -49,10 +61,34 @@ function CampaignEditor({ data, notice, setNotice }: {
   const [mover, setMover] = useState('')
   const { current, limits } = data
 
-  const setTopic = (i: number, k: keyof Topic, v: string) =>
+  const setTopic = (i: number, k: 'name' | 'learn', v: string) =>
     setDraft({ ...draft, topics: draft.topics.map((t, j) => (j === i ? { ...t, [k]: v } : t)) })
+  const setMust = (i: number, must: boolean) =>
+    setDraft({ ...draft, topics: draft.topics.map((t, j) => (j === i ? { ...t, must } : t)) })
+  const mustMax = limits.agent.must_max[draft.agent.length] ?? limits.topics
+  const musts = draft.topics.filter((t) => t.must && t.name.trim()).length
   const setTrigger = (i: number, k: keyof Trigger, v: string) =>
     setDraft({ ...draft, triggers: draft.triggers.map((t, j) => (j === i ? { ...t, [k]: v } : t)) })
+  const setProduct = (p: Partial<Product>) => setDraft({ ...draft, product: { ...draft.product, ...p } })
+  const setIssue = (i: number, k: keyof Issue, v: string) =>
+    setProduct({ issues: draft.product.issues.map((x, j) => (j === i ? { ...x, [k]: v } : x)) })
+  const setFaq = (i: number, k: keyof Faq, v: string) =>
+    setProduct({ faqs: draft.product.faqs.map((x, j) => (j === i ? { ...x, [k]: v } : x)) })
+  const setNever = (i: number, v: string) =>
+    setProduct({ never: draft.product.never.map((x, j) => (j === i ? v : x)) })
+  // A new gender starts on that gender's first (recommended) voice.
+  const setAgent = (a: Partial<AgentSettings>) => setDraft({
+    ...draft,
+    agent: { ...draft.agent, ...a, ...(a.gender && a.gender !== draft.agent.gender ? { voice: limits.agent.voices[a.gender][0] } : {}) },
+  })
+  const opts = limits.agent
+  const choice = (id: string, label: string, value: string, options: [string, string][], onChange: (v: string) => void) => (
+    <div className="space-y-1"><Label htmlFor={id} className="text-xs">{label}</Label>
+      <Select value={value} onValueChange={onChange}>
+        <SelectTrigger id={id} className="w-full"><SelectValue /></SelectTrigger>
+        <SelectContent>{options.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
+      </Select></div>
+  )
 
   return (
     <>
@@ -86,11 +122,71 @@ function CampaignEditor({ data, notice, setNotice }: {
                   onChange={(e) => setDraft({ ...draft, agent_name: e.target.value })} /></div>
             </div>
 
+            <SectionTitle>The agent</SectionTitle>
+            <p className="text-sm text-muted-foreground">How the agent sounds on the call. The gender also sets the Hindi it uses for itself ("samajh gaya" or "samajh gayi"), so pick an agent name to match. Voices are Sarvam's; another voice provider keeps its own voice.</p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {choice('ag', 'Voice', draft.agent.gender, opts.genders.map((g) => [g, `${cap(g)} voice`]), (v) => setAgent({ gender: v }))}
+              {choice('av', 'Which voice', draft.agent.voice,
+                opts.voices[draft.agent.gender].map((v, i) => [v, i === 0 ? `${cap(v)} (recommended)` : cap(v)]), (v) => setAgent({ voice: v }))}
+              {choice('at', 'Tone', draft.agent.tone, Object.entries(opts.tones), (v) => setAgent({ tone: v }))}
+              {choice('al', 'Starting language', draft.agent.language, Object.entries(opts.languages), (v) => setAgent({ language: v }))}
+              {choice('alen', 'Call length', draft.agent.length, Object.entries(opts.lengths), (v) => setAgent({ length: v }))}
+            </div>
+
+            <SectionTitle>About the product</SectionTitle>
+            <p className="text-sm text-muted-foreground">Facts the agent answers customers' questions from. It won't add to them: a question that isn't covered here becomes a support ticket, and the call carries on. All optional; leave a row empty to remove it.</p>
+            <div className="space-y-1"><Label htmlFor="pdesc" className="text-xs">What it is and its main features</Label>
+              <Textarea id="pdesc" rows={3} maxLength={limits.product.description} value={draft.product.description}
+                placeholder="e.g. PowerBlend 600: a 600 W blender with 3 jars and a 2-year warranty, made for Indian kitchens."
+                onChange={(e) => setProduct({ description: e.target.value })} /></div>
+
+            <p className="pt-1 text-xs font-medium">Known issues, and what the agent should say (up to {limits.product.issues})</p>
+            {draft.product.issues.map((x, i) => (
+              <div key={`issue${i}`} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2">
+                <div className="space-y-1"><Label htmlFor={`pi${i}`} className="text-xs">Issue {i + 1}</Label>
+                  <Input id={`pi${i}`} maxLength={limits.text} value={x.issue} placeholder="e.g. The jar lid leaks when overfilled"
+                    onChange={(e) => setIssue(i, 'issue', e.target.value)} /></div>
+                <div className="space-y-1"><Label htmlFor={`pr${i}`} className="text-xs">What to say</Label>
+                  <Input id={`pr${i}`} maxLength={limits.text} value={x.reply} placeholder="e.g. Fill only to the MAX line; a new seal ships free if it still leaks"
+                    onChange={(e) => setIssue(i, 'reply', e.target.value)} /></div>
+              </div>
+            ))}
+
+            <p className="pt-1 text-xs font-medium">Questions customers ask (up to {limits.product.faqs})</p>
+            {draft.product.faqs.map((x, i) => (
+              <div key={`faq${i}`} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2">
+                <div className="space-y-1"><Label htmlFor={`pq${i}`} className="text-xs">Question {i + 1}</Label>
+                  <Input id={`pq${i}`} maxLength={limits.text} value={x.q} placeholder="e.g. Do you make the blenders yourselves?"
+                    onChange={(e) => setFaq(i, 'q', e.target.value)} /></div>
+                <div className="space-y-1"><Label htmlFor={`pa${i}`} className="text-xs">Answer</Label>
+                  <Input id={`pa${i}`} maxLength={limits.text} value={x.a} placeholder="e.g. Designed by us, made by our partner factory in Pune"
+                    onChange={(e) => setFaq(i, 'a', e.target.value)} /></div>
+              </div>
+            ))}
+
+            <p className="pt-1 text-xs font-medium">Never promise or claim (up to {limits.product.never})</p>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {draft.product.never.map((x, i) => (
+                <Input key={`never${i}`} aria-label={`Never promise ${i + 1}`} maxLength={limits.text} value={x}
+                  placeholder={i === 0 ? 'e.g. A refund or replacement: support decides' : ''}
+                  onChange={(e) => setNever(i, e.target.value)} />
+              ))}
+            </div>
+
             <SectionTitle>Topics to learn about (up to {limits.topics})</SectionTitle>
-            <p className="text-sm text-muted-foreground">The agent brings these up as the conversation allows, following the customer's lead. Leave a row empty to remove it.</p>
+            <p className="text-sm text-muted-foreground">The agent brings these up as the conversation allows, following the customer's lead. Tick <strong>Must ask</strong> for the ones it has to cover before saying goodbye; after each call, any it missed is flagged on the call's page. Leave a row empty to remove it.</p>
+            {musts > mustMax && (
+              <p className="text-sm text-destructive">This call length wraps up after about {mustMax} answers, so at most {mustMax} topics can be must-ask.</p>
+            )}
             {draft.topics.map((t, i) => (
               <div key={i} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-[4.5rem_12rem_1fr]">
-                <span className="pt-2 font-mono text-xs text-muted-foreground">Topic {i + 1}</span>
+                <div className="space-y-2 pt-2">
+                  <span className="block font-mono text-xs text-muted-foreground">Topic {i + 1}</span>
+                  <label className="flex items-center gap-1.5 text-xs">
+                    <input type="checkbox" className="accent-brand" checked={!!t.must} onChange={(e) => setMust(i, e.target.checked)} />
+                    Must ask
+                  </label>
+                </div>
                 <div className="space-y-1"><Label htmlFor={`tn${i}`} className="text-xs">Name</Label>
                   <Input id={`tn${i}`} maxLength={limits.name} value={t.name} placeholder="e.g. Noise" onChange={(e) => setTopic(i, 'name', e.target.value)} /></div>
                 <div className="space-y-1"><Label htmlFor={`tl${i}`} className="text-xs">What to learn</Label>

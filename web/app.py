@@ -154,7 +154,8 @@ def escalations_page(request: Request, campaign: str | None = None):
 # Localhost-only internal tool, like the rest of the dashboard: no auth/CSRF yet (D28).
 
 LIMITS = {"topics": cmp.MAX_TOPICS, "triggers": cmp.MAX_TRIGGERS, "name": cmp.NAME_MAX,
-          "text": cmp.TEXT_MAX, "safety": cmp.SAFETY_BASE, "severities": cmp.SEVERITIES}
+          "text": cmp.TEXT_MAX, "safety": cmp.SAFETY_BASE, "severities": cmp.SEVERITIES,
+          "product": cmp.PRODUCT_LIMITS, "agent": cmp.AGENT_OPTIONS}
 
 
 def form_version(form) -> dict:
@@ -258,6 +259,7 @@ class TopicIn(BaseModel):
     id: str = ""
     name: str = ""
     learn: str = ""
+    must: bool = False  # must ask (D69)
 
 
 class TriggerIn(BaseModel):
@@ -266,11 +268,38 @@ class TriggerIn(BaseModel):
     severity: str = "normal"
 
 
+class IssueIn(BaseModel):
+    issue: str = ""
+    reply: str = ""
+
+
+class FaqIn(BaseModel):
+    q: str = ""
+    a: str = ""
+
+
+class ProductIn(BaseModel):
+    description: str = ""
+    issues: list[IssueIn] = []
+    faqs: list[FaqIn] = []
+    never: list[str] = []
+
+
+class AgentIn(BaseModel):
+    gender: str = ""
+    voice: str = ""
+    tone: str = ""
+    language: str = ""
+    length: str = ""
+
+
 class VersionIn(BaseModel):
     company: str = ""
     agent_name: str = ""
     topics: list[TopicIn] = []
     triggers: list[TriggerIn] = []
+    product: ProductIn | None = None  # left out: the current product info is kept (D67)
+    agent: AgentIn | None = None  # left out: the current agent settings are kept (D68)
 
 
 class CustomerMove(BaseModel):
@@ -386,7 +415,9 @@ def api_call(call_id: str, owner: str = Depends(owner_of)):
         call = q.call_detail(conn, call_id)
         cv = (db.get_campaign_version(conn, call["campaign_id"], call["campaign_version"])
               if call.get("campaign_id") else None)
-    return {**call, "cv": cv, "latency": latency_stats(call)}
+    # Must-ask topics this call's feedback says nothing about (D69).
+    return {**call, "cv": cv, "latency": latency_stats(call),
+            "missed_must_ask": cmp.missed_must_ask(cv, call.get("feedback"))}
 
 
 @api.get("/escalations")

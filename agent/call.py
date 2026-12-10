@@ -57,6 +57,12 @@ class CallState:
     language: str = ENGLISH               # the call's language, kept by the bot (D54)
     guards_used: list[str] = field(default_factory=list)  # code-enforced rules that fired (D56)
     campaign_version: int | None = None
+    goodbyes_called_off: int = 0          # end_call goodbyes the customer talked through (D65)
+    wrap_not_before: int = 0              # answers before the wrap/end guards may fire again (D65)
+    gender: str = "male"                  # the agent's, for its own Hindi verb forms (D68)
+    wrap_at: int | None = None            # the campaign's call length (D68); None = guards' defaults
+    end_at: int | None = None
+    must_ask: list[str] = field(default_factory=list)  # the campaign's must-ask topic names (D69)
 
     def to_dict(self) -> dict:
         return asdict(self)

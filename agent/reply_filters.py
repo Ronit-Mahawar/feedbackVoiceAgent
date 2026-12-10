@@ -104,6 +104,14 @@ EMPTY_REPLY = {
     lang.ENGLISH: "Sorry, I didn't quite catch that. Could you say it again?",
     lang.HINGLISH: "Maaf kijiye, main theek se samajh nahi paaya. Kya aap ek baar phir bata sakte hain?",
 }
+EMPTY_REPLY_FEMALE = {  # a female agent (D68)
+    **EMPTY_REPLY,
+    lang.HINGLISH: "Maaf kijiye, main theek se samajh nahi paayi. Kya aap ek baar phir bata sakte hain?",
+}
+
+
+def empty_reply(language: str, gender: str = lang.MALE) -> str:
+    return (EMPTY_REPLY_FEMALE if gender == lang.FEMALE else EMPTY_REPLY)[language]
 GRACE_SECS = 0.05
 
 
@@ -137,7 +145,7 @@ class EmptyReplyGuard(FrameProcessor):
             self._guarding = False
             await asyncio.sleep(GRACE_SECS)  # a barge-in now cancels this frame, and the line with it
             self.fallbacks += 1
-            line = EMPTY_REPLY[self._state.language]
+            line = empty_reply(self._state.language, getattr(self._state, "gender", lang.MALE))
             logger.warning(f"🤐 the LLM replied with nothing, saying: {line!r} (D61)")
             out = AggregatedTextFrame(text=line, text_type="sentence")  # as the note filter sends text on
             out.append_to_context = True

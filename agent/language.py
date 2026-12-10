@@ -11,13 +11,23 @@ English only. So the code keeps the call's language:
 - the scripted lines and the tool text follow it.
 
 Hindi is written in Roman script throughout, as the voice rules ask (Sarvam reads Roman
-Hinglish best). The agent is a man (Kabir, with Sarvam's male voice "shubh"), so the scripted
-lines use masculine forms ("raha hoon", "karunga"), as the prompt asks the model to (D62).
+Hinglish best). Hindi marks the speaker's gender in verbs ("raha/rahi hoon", "karunga/karungi"),
+so the scripted lines follow the campaign's agent gender (D62 made the agent male; D68 lets a
+campaign choose), as the prompt asks the model to.
+
+D68: a campaign can also fix the starting language (always Hinglish or always English)
+instead of following each customer's record.
 """
 import re
 
 ENGLISH = "english"
 HINGLISH = "hinglish"
+MALE, FEMALE = "male", "female"
+
+
+def by_gender(gender: str, male: str, female: str) -> str:
+    """The agent's own verb form: "raha" or "rahi", "karunga" or "karungi"."""
+    return female if gender == FEMALE else male
 
 # Common Hindi words as Sarvam's translit mode writes them. Words that are also English
 # ("main", "me", "to", "so", "par", "the") are left out on purpose.
@@ -38,7 +48,11 @@ _DEVANAGARI = re.compile(r"[ऀ-ॿ]")
 _WORD = re.compile(r"[a-z']+")
 
 
-def start_language(customer: dict) -> str:
+def start_language(customer: dict, cv: dict | None = None) -> str:
+    """The campaign's choice if it fixes one (D68), else the customer's record (D54)."""
+    fixed = ((cv or {}).get("agent") or {}).get("language")
+    if fixed in (HINGLISH, ENGLISH):
+        return fixed
     return HINGLISH if (customer.get("language_hint") or "").lower() in ("hindi", "hinglish") else ENGLISH
 
 
@@ -72,12 +86,13 @@ def say_digits(number: str, language: str = ENGLISH) -> str:
     return " ".join(words[int(d)] for d in number)
 
 
-def opener(language: str, first: str, agent_name: str, company: str, product: str) -> str:
+def opener(language: str, first: str, agent_name: str, company: str, product: str, gender: str = MALE) -> str:
     """The scripted first line with the AI + recording disclosure (D9, D18)."""
     if language == HINGLISH:
-        return (f"Hello, kya main {first} ji se baat kar raha hoon? Main {agent_name} hoon, {company} ka "
+        raha = by_gender(gender, "raha", "rahi")
+        return (f"Hello, kya main {first} ji se baat kar {raha} hoon? Main {agent_name} hoon, {company} ka "
                 f"AI assistant. Yeh call record ho rahi hai. Main aapke {product} ke baare mein call kar "
-                f"raha hoon. Kya aapke paas do minute hain?")
+                f"{raha} hoon. Kya aapke paas do minute hain?")
     return (f"Hi, is this {first}? This is {agent_name}, {company}'s AI assistant. "
             f"This call is recorded. I'm calling about your {product}. "
             f"Do you have two minutes?")
@@ -87,6 +102,14 @@ NO_RESPONSE_GOODBYE = {
     ENGLISH: "Looks like I've lost you. I'll try another time. Take care!",
     HINGLISH: "Lagta hai aapki aawaaz nahi aa rahi. Main baad mein phir call karunga. Take care!",
 }
+NO_RESPONSE_GOODBYE_FEMALE = {
+    **NO_RESPONSE_GOODBYE,
+    HINGLISH: "Lagta hai aapki aawaaz nahi aa rahi. Main baad mein phir call karungi. Take care!",
+}
+
+
+def no_response_goodbye(language: str, gender: str = MALE) -> str:
+    return (NO_RESPONSE_GOODBYE_FEMALE if gender == FEMALE else NO_RESPONSE_GOODBYE)[language]
 TIME_LIMIT_GOODBYE = {
     ENGLISH: "I'm so sorry, I have to wrap up now. Thank you so much for your time!",
     HINGLISH: "Maaf kijiye, mujhe ab call khatam karni hogi. Aapke time ke liye bahut shukriya!",

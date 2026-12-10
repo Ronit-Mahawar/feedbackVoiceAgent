@@ -68,6 +68,11 @@ export function CallPage() {
           {fb ? (
             <>
               <p className="mb-4 text-sm">{fb.summary}</p>
+              {call.missed_must_ask && call.missed_must_ask.length > 0 && (
+                <p className="mb-4 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-sm">
+                  <strong>Missed must-ask:</strong> {call.missed_must_ask.join(', ')}. The campaign marks {call.missed_must_ask.length === 1 ? 'it' : 'them'} as must ask, but nothing about {call.missed_must_ask.length === 1 ? 'it' : 'them'} was extracted from this call.
+                </p>
+              )}
               <Facts rows={[
                 ['Sentiment', <SentimentChip key="s" s={fb.overall_sentiment} />],
                 ['Rating', fb.overall_rating != null ? `${fb.overall_rating} / 10` : 'Not stated'],

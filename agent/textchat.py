@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from call import CallState, NotCallable, load_campaign, load_customer, run_tool, tools_for  # noqa: E402
 from system_notes import strip_system_notes  # noqa: E402
 from goodbye import looks_like_goodbye  # noqa: E402
+import campaigns as cmp  # noqa: E402
 import guards  # noqa: E402
 from reply_filters import ThinkStripper  # noqa: E402
 import language as lang  # noqa: E402
@@ -230,8 +231,11 @@ class TextCall:
     def __init__(self, customer: dict):
         self.provider, self.model = llm_provider.live_provider(), llm_provider.model("live")
         cv = load_campaign(customer)  # same campaign version for the whole call (D37)
+        agent, length = cmp.agent_of(cv), cmp.length_of(cv)  # as the voice bot does (D68)
         self.state = CallState(customer=customer, campaign_id=cv["campaign_id"],
-                               campaign_version=cv["version"], language=lang.start_language(customer))
+                               campaign_version=cv["version"], language=lang.start_language(customer, cv),
+                               gender=agent["gender"], wrap_at=length["wrap_at"], end_at=length["end_at"],
+                               must_ask=[t["name"] for t in cmp.must_ask(cv)])
         first = opener(customer, cv)
         self.chat = BACKENDS[self.provider](build_system_prompt(customer, cv), first, self.model,
                                             tools_for(cv, self.state.language))

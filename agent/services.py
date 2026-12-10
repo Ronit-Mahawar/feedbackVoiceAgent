@@ -124,7 +124,9 @@ def make_stt():
     raise RuntimeError(f"Unknown STT_PROVIDER={provider}")
 
 
-def make_tts():
+def make_tts(sarvam_voice: str | None = None):
+    """`sarvam_voice`: the campaign's voice (D68). Only Sarvam has a voice list per gender; the
+    other providers keep the voice id from .env."""
     provider = os.getenv("TTS_PROVIDER", "cartesia")
     logger.info(f"TTS provider: {provider}")
     if provider == "cartesia":
@@ -153,8 +155,10 @@ def make_tts():
 
         settings = SarvamTTSService.Settings(
             model=os.getenv("SARVAM_TTS_MODEL", "bulbul:v3"), language="hi-IN")
-        if os.getenv("SARVAM_SPEAKER"):
-            settings.voice = os.getenv("SARVAM_SPEAKER")
+        voice = sarvam_voice or os.getenv("SARVAM_SPEAKER")  # the campaign's choice wins (D68)
+        if voice:
+            settings.voice = voice
+            logger.info(f"Sarvam voice: {voice}")
         return SarvamTTSService(api_key=_need("SARVAM_API_KEY"), settings=settings)
     raise RuntimeError(f"Unknown TTS_PROVIDER={provider}")
 

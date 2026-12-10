@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS campaign_versions (
     agent_name  TEXT NOT NULL,
     topics      TEXT NOT NULL,                   -- JSON [{id, name, learn}]
     triggers    TEXT NOT NULL,                   -- JSON [{id, when, severity}]
+    product     TEXT,                            -- JSON about the product, NULL = none (D67)
+    agent       TEXT,                            -- JSON voice/tone/language/length, NULL = defaults (D68)
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (campaign_id, version)
 );
@@ -127,6 +129,8 @@ _ADDED_COLUMNS = [
     ("escalations", "note", "TEXT"),
     ("calls", "latency", "TEXT"),
     ("campaigns", "owner", "TEXT"),  # lowercase email of the workspace it belongs to (D53)
+    ("campaign_versions", "product", "TEXT"),  # JSON: about the product (D67); NULL = none given
+    ("campaign_versions", "agent", "TEXT"),    # JSON: voice, tone, language, length (D68); NULL = defaults
 ]
 
 
@@ -422,6 +426,8 @@ def mark_escalation_invalid(conn, ticket: str, note: str) -> bool:
 def _version(row) -> dict:
     v = dict(row)
     v["topics"], v["triggers"] = json.loads(v["topics"]), json.loads(v["triggers"])
+    v["product"] = {**cmp.empty_product(), **json.loads(v["product"])} if v.get("product") else cmp.empty_product()
+    v["agent"] = cmp.agent_of({"agent": json.loads(v["agent"]) if v.get("agent") else None})
     return v
 
 
@@ -445,10 +451,13 @@ def create_campaign(conn, name: str, data: dict, campaign_id: str | None = None,
 
 def _insert_version(conn, campaign_id: str, number: int, v: dict) -> None:
     conn.execute(
-        """INSERT INTO campaign_versions (campaign_id, version, company, agent_name, topics, triggers)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+        """INSERT INTO campaign_versions (campaign_id, version, company, agent_name, topics, triggers, product,
+                                           agent)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (campaign_id, number, v["company"], v["agent_name"],
-         json.dumps(v["topics"], ensure_ascii=False), json.dumps(v["triggers"], ensure_ascii=False)))
+         json.dumps(v["topics"], ensure_ascii=False), json.dumps(v["triggers"], ensure_ascii=False),
+         json.dumps(v["product"], ensure_ascii=False) if cmp.has_product(v.get("product")) else None,
+         json.dumps(cmp.agent_of(v))))
 
 
 def save_campaign_version(conn, campaign_id: str, data: dict) -> int:
@@ -459,6 +468,15 @@ def save_campaign_version(conn, campaign_id: str, data: dict) -> int:
     current = latest_campaign_version(conn, campaign_id)
     if current is None:
         raise KeyError(campaign_id)
+    if data.get("product") is None:
+        # A form without the product section (the local HTML page) keeps what's there (D67).
+        data = {**data, "product": current["product"]}
+    if data.get("agent") is None:
+        data = {**data, "agent": current["agent"]}  # likewise the agent settings (D68)
+    if data.get("topics") and not any("must" in t for t in data["topics"]):
+        # No must-ask flags sent at all (the local HTML page): keep each topic's flag (D69).
+        must = {t["id"] for t in current["topics"] if t.get("must")}
+        data = {**data, "topics": [{**t, "must": t.get("id") in must} for t in data["topics"]]}
     version = cmp.validate(data)
     if cmp.content_of(version) == cmp.content_of(current):
         return current["version"]

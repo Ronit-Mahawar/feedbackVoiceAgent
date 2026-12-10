@@ -78,8 +78,22 @@ export interface Escalation {
   product: string
 }
 
-export interface Topic { id: string; name: string; learn: string }
+export interface Topic { id: string; name: string; learn: string; must?: boolean }
 export interface Trigger { id: string; when: string; severity: string }
+export interface Issue { issue: string; reply: string }
+export interface Faq { q: string; a: string }
+/** About the product (D67): facts the agent answers questions from. */
+export interface Product { description: string; issues: Issue[]; faqs: Faq[]; never: string[] }
+/** How the agent comes across (D68). Fixed choices; the labels come from the API. */
+export interface AgentSettings { gender: string; voice: string; tone: string; language: string; length: string }
+export interface AgentOptions {
+  genders: string[]
+  voices: Record<string, string[]>
+  tones: Record<string, string>
+  languages: Record<string, string>
+  lengths: Record<string, string>
+  must_max: Record<string, number>
+}
 
 export interface CampaignVersion {
   campaign_id: string
@@ -90,6 +104,8 @@ export interface CampaignVersion {
   agent_name: string
   topics: Topic[]
   triggers: Trigger[]
+  product: Product
+  agent: AgentSettings
   calls?: number
 }
 
@@ -101,6 +117,8 @@ export interface CallDetail extends CallRow {
   campaign_version: number | null
   cv: CampaignVersion | null
   latency: { n: number; median: number; p90: number; max: number } | null
+  /** Must-ask topics this call's extracted feedback says nothing about (D69). */
+  missed_must_ask?: string[]
   feedback: null | {
     model: string
     extracted_at: string
@@ -144,5 +162,9 @@ export interface CampaignDetail {
   current: CampaignVersion
   members: Customer[]
   others: Customer[]
-  limits: { topics: number; triggers: number; name: number; text: number; safety: string; severities: string[] }
+  limits: {
+    topics: number; triggers: number; name: number; text: number; safety: string; severities: string[]
+    product: { description: number; issues: number; faqs: number; never: number }
+    agent: AgentOptions
+  }
 }

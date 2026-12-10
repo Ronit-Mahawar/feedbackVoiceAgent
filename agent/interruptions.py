@@ -21,7 +21,8 @@ import asyncio
 import re
 
 from loguru import logger
-from pipecat.frames.frames import (InterimTranscriptionFrame, TranscriptionFrame, VADUserStartedSpeakingFrame,
+from pipecat.frames.frames import (BotStartedSpeakingFrame, InterimTranscriptionFrame, TranscriptionFrame,
+                                   VADUserStartedSpeakingFrame,
                                    VADUserStoppedSpeakingFrame)
 from pipecat.turns.user_start import MinWordsUserTurnStartStrategy
 
@@ -45,6 +46,14 @@ QUESTION_WORDS = {
     "क्या", "कौन", "कैसे", "कहाँ", "कहां", "क्यों", "क्यूं", "कब", "व्हाट", "पार्डन",
 }
 STOP_WORDS |= QUESTION_WORDS
+
+# While a goodbye can still be called off (D65), thanks and goodbyes said over it are the
+# customer saying goodbye back, not more to say, so they count like backchannels.
+GOODBYE_WORDS = {
+    "thank", "thanks", "thankyou", "you", "bye", "byebye", "shukriya", "dhanyavaad", "dhanyawad",
+    "welcome", "good", "day", "night", "take", "care", "aapka", "bhi", "din", "achha",
+    "थैंक", "थैंक्स", "यू", "बाय", "शुक्रिया", "धन्यवाद", "वेलकम", "गुड", "डे", "आपका", "भी", "दिन",
+}
 STOP_PHRASES = [
     ("ek", "minute"), ("ek", "minut"), ("ek", "second"), ("ek", "sec"), ("one", "second"),
     ("one", "minute"), ("nahi", "nahi"), ("nahin", "nahin"), ("no", "no"),
@@ -84,25 +93,49 @@ class StopWordsUserTurnStartStrategy(MinWordsUserTurnStartStrategy):
     """MinWords, plus stop words that interrupt on their own, backchannels that never count,
     and `voice_secs` of continuous speech that interrupts with no words yet (None: off).
 
+    D65: between the end of the customer's turn and the agent's first sound (the reply is
+    being written and voiced), the customer starting to talk again starts a turn at once,
+    from VAD, so the reply is dropped before it plays instead of over them. When the agent
+    is just waiting for them, a turn still starts on their first word, so a cough doesn't.
+
+    `confirm_goodbye()` (D65): the agent has started an end_call goodbye that can still be
+    called off. Only words start a turn then (no VAD, no voice timer), and thanks or goodbyes
+    don't count, so "thank you, bye" over the goodbye lets it finish but real words stop it.
+
     Once `close()` is called (the agent is saying goodbye and the call is ending), nothing
     the customer says starts a turn, so the goodbye is always spoken in full (D43).
     """
 
     closing = False
+    confirming = False
 
     def __init__(self, *, voice_secs: float | None = None, **kwargs):
         super().__init__(**kwargs)
         self._voice_secs = voice_secs
         self._voice_task: asyncio.Task | None = None
+        self._reply_pending = False  # their turn ended and the agent hasn't started speaking
 
     def close(self):
         self.closing = True
+        self.confirming = False
+
+    def confirm_goodbye(self, on: bool = True):
+        self.confirming = on
+
+    async def handle_user_turn_stopped(self):
+        self._reply_pending = True
+        await super().handle_user_turn_stopped()
 
     async def process_frame(self, frame):
         await super().process_frame(frame)
-        if isinstance(frame, VADUserStartedSpeakingFrame):
+        if isinstance(frame, BotStartedSpeakingFrame):
+            self._reply_pending = False
+        elif isinstance(frame, VADUserStartedSpeakingFrame):
             await self._stop_voice_timer()
-            if self._voice_secs and self._bot_speaking and not self.closing:
+            if self._reply_pending and not self._bot_speaking and not self.closing and not self.confirming:
+                logger.info("🗣  customer started talking again before the reply played; dropping it (D65)")
+                await self.report_user_turn_started()
+            elif self._voice_secs and self._bot_speaking and not self.closing and not self.confirming:
                 # VAD already heard frame.start_secs of speech before it said so
                 wait = max(0.0, self._voice_secs - frame.start_secs)
                 self._voice_task = self.create_task(self._voice_timer(wait), "voice_timer")
@@ -112,7 +145,7 @@ class StopWordsUserTurnStartStrategy(MinWordsUserTurnStartStrategy):
     async def _voice_timer(self, wait: float):
         await asyncio.sleep(wait)
         self._voice_task = None
-        if self._bot_speaking and not self.closing:
+        if self._bot_speaking and not self.closing and not self.confirming:
             logger.debug(f"{self} customer has talked for {self._voice_secs:.1f} s over the agent, interrupting")
             await self.report_user_turn_started()
 
@@ -122,6 +155,7 @@ class StopWordsUserTurnStartStrategy(MinWordsUserTurnStartStrategy):
             await self.cancel_task(task)
 
     async def handle_user_turn_started(self):
+        self._reply_pending = False
         await self._stop_voice_timer()
         await super().handle_user_turn_started()
 
@@ -133,10 +167,12 @@ class StopWordsUserTurnStartStrategy(MinWordsUserTurnStartStrategy):
         if self.closing:
             logger.debug(f"{self} goodbye in progress, not interrupting: {frame.text!r}")
             return await self.trigger_reset_aggregation()
-        if not self._bot_speaking:
+        if not self._bot_speaking and not self.confirming:
             return await super()._handle_transcription(frame)  # agent quiet: one word is enough
         words = words_of(frame.text)
         stop = has_stop(words)
+        if self.confirming:  # D65: thanks and goodbyes over a goodbye don't call it off
+            words = [w for w in words if w not in GOODBYE_WORDS]
         content = len(content_words(words))
         trigger = stop or content >= self._min_words
         logger.debug(f"{self} should_trigger={trigger} stop_word={stop} content_words={content} "

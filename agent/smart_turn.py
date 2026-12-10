@@ -27,10 +27,16 @@ when it is unsure (0.2 to 0.85), the final transcript decides (`transcript_verdi
   mid-thought, so the silence fallback becomes the 2.5 s mid-thought wait.
 Sarvam ends almost every final transcript with punctuation (124 of 127 saved turns), so
 punctuation alone would end nearly every turn; that's why a score below 0.2 still wins.
+
+D65: however sure Smart Turn is, the turn never ends before TURN_MIN_SILENCE_SECS (0.4 s) of
+silence. Smart Turn scored 0.93-0.98 on 0.35-0.45 s breaths between sentences in the 7 Dec
+02:56 demo, and VAD reports a stop after only 0.2 s, so the agent answered into them.
+LiveKit's floor is 0.3-0.5 s and Pipecat's plain timeout strategy waits 0.8 s.
 """
 import asyncio
 import os
 import re
+import time
 from collections.abc import Callable
 
 from loguru import logger
@@ -44,6 +50,11 @@ FALLBACK_SECS = 1.2
 MIDTHOUGHT_BELOW = 0.2
 MIDTHOUGHT_SECS = 2.5
 GRACE_SECS = 0.25   # D61, default chosen by Claude (the value Bumblebee runs with)
+MIN_SILENCE_SECS = 0.4  # D65: no turn ends before this much silence, however sure Smart Turn is
+
+
+def min_silence_secs() -> float:
+    return float(os.getenv("TURN_MIN_SILENCE_SECS", MIN_SILENCE_SECS))
 
 
 def complete_at() -> float:
@@ -150,17 +161,26 @@ class TranscriptTurnStop(TurnAnalyzerUserTurnStopStrategy):
     filler makes it wait longer. New speech cancels the grace.
     """
 
-    def __init__(self, *, turn_analyzer: StrictSmartTurn, grace: float | None = None, **kwargs):
+    def __init__(self, *, turn_analyzer: StrictSmartTurn, grace: float | None = None,
+                 min_silence: float | None = None, **kwargs):
         super().__init__(turn_analyzer=turn_analyzer, **kwargs)
         self._grace_secs = grace_secs() if grace is None else grace
         self._grace_task: asyncio.Task | None = None
         self._final_text = ""
+        self._min_silence = min_silence_secs() if min_silence is None else min_silence
+        self._silent_since: float | None = None  # when they actually stopped (monotonic)
+        self._hold_task: asyncio.Task | None = None
 
     async def process_frame(self, frame):
         if isinstance(frame, VADUserStartedSpeakingFrame):
             await self._cancel_grace()
+            await self._cancel_hold()
             self._turn_analyzer.last_probability = None
             self._final_text = ""
+            self._silent_since = None
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            # before super(): Smart Turn scores the pause in there and may end the turn at once
+            self._silent_since = time.monotonic() - frame.stop_secs
         await super().process_frame(frame)
         if isinstance(frame, TranscriptionFrame):
             self._final_text = frame.text
@@ -195,6 +215,32 @@ class TranscriptTurnStop(TurnAnalyzerUserTurnStopStrategy):
             task, self._grace_task = self._grace_task, None
             await self.cancel_task(task)
 
+    async def report_user_turn_stopped(self, **kwargs):
+        """End the turn, but never before `min_silence` of silence (D65)."""
+        wait = 0.0 if self._silent_since is None else self._silent_since + self._min_silence - time.monotonic()
+        if wait <= 0:
+            return await super().report_user_turn_stopped(**kwargs)
+        if self._hold_task is None:
+            self._hold_task = self.create_task(self._report_after(wait, kwargs), "min_silence")
+
+    async def _report_after(self, wait: float, kwargs: dict):
+        await asyncio.sleep(wait)
+        self._hold_task = None
+        if self._vad_user_speaking:
+            return  # they started again; the next pause decides
+        await super().report_user_turn_stopped(**kwargs)
+
+    async def _cancel_hold(self):
+        if self._hold_task:
+            task, self._hold_task = self._hold_task, None
+            await self.cancel_task(task)
+
     async def _reset(self):
         await self._cancel_grace()
+        await self._cancel_hold()
         await super()._reset()
+
+    async def cleanup(self):
+        await self._cancel_grace()
+        await self._cancel_hold()
+        await super().cleanup()

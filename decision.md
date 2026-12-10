@@ -1378,3 +1378,95 @@ Tests: 279 passed, 5 skipped.
 **Risk:** a sentence the customer starts over the agent that contains one of these words ("kya bataun...") now stops the agent at that word, a little sooner than the 2-word rule would. That is the intended behaviour for a customer who talks over the agent.
 
 **Checks:** `tests/test_interruptions_d40.py`: a lone "Kya?", "क्या", "Kaun?", "What?" and others cut the agent off; "haan", "accha ji", "ठीक है", "Ya." still don't. 298 passed, 5 skipped.
+
+## D65. The agent stops talking over the customer's pauses (decided by Ronit)
+
+**Problem:** in the 7 Dec 02:56 demo the agent talked over the customer three times, and once hung up on them. From the call's audio (D63), the customer took 0.35-0.45 s breaths between sentences of a complaint:
+- Smart Turn scored those breaths 0.93-0.98 ("finished"). VAD reports a stop after 0.2 s of silence, so the turn ended at once, and Sarvam's reply was ready about 0.5 s later.
+- When the customer went on, the turn only restarted on their first transcribed word (0.5-0.75 s), so a reply already playing ran 0.65 s over them.
+- After "Bijli toh pehle din se hi ganda le raha hai." the wrap guard (D56) asked for end_call, and the goodbye can't be interrupted (D43): the agent spoke over "But kaatne waali cheez toh do teen din mein start ho gayi thi" for about 10 s and hung up.
+
+**Research** (how others handle it): Pipecat's default starts a turn from VAD; LiveKit waits at least 0.3-0.5 s and uses VAD for barge-in; Deepgram holds `end_call` until the turn is confirmed and drops it if the user resumes. Smart Turn v3's own results show more false "finished" calls in Hindi (4.40%) than English (2.64%).
+
+**Decided by Ronit:** fixes 1, 2 and 4 of the four proposed (not 3: a text check like "Dekh." ending a turn).
+
+**Changes:**
+1. **Talking again drops a reply before it plays** (`agent/interruptions.py`): after the customer's turn ends and before the agent's first sound, VAD hearing them starts a turn at once, which cancels the reply in progress. When the agent is just waiting, the first word still starts a turn (a cough doesn't), and while it speaks the D58/D64 barge-in rules are unchanged.
+2. **A minimum silence** (`agent/smart_turn.py`): however sure Smart Turn is, a turn ends only after `TURN_MIN_SILENCE_SECS` (0.4 s) of silence; talking in that time keeps the turn open. Costs up to 0.2 s per reply. With 1, a pause up to about 0.6 s is now caught before the reply plays (0.4 s floor + about 0.4 s to write and voice the reply, minus VAD's 0.2 s to hear them).
+3. **A goodbye can be called off** (`agent/bot.py`): after end_call the goodbye is spoken, but for `GOODBYE_CONFIRM_SECS` (2 s) the customer can call it off with real words (2 that aren't backchannels or thanks/goodbyes, or a stop word). Then the goodbye stops, the call goes on, a note tells the LLM they kept talking, and the wrap and end guards skip this answer and the next. "Thank you, bye" over the goodbye doesn't call it off. After the 2 s the goodbye is uninterruptible as before (D43) and the call ends when it has played. `CallState.goodbyes_called_off` counts it.
+
+**Checks:** `tests/test_turns_d65.py`, 14 tests: a resumed turn drops the reply; a sound while the agent waits starts nothing; the minimum silence holds a sure turn and a 0.35 s breath keeps it open; thanks over a goodbye don't call it off, "बट काटने" and "Ruko" do; the guards wait after a called-off goodbye. 312 passed, 5 skipped.
+
+**Not done yet:** tried on a live call. Also seen in the demo and left for later: the complaint about power use and poor cutting raised no support ticket, because the problem guard's word list doesn't match "vahiyaat" or "dikkatein".
+
+## D66. A step-by-step timeline of every call, and a command to read it (decided by Ronit)
+
+**Problem:** to see what happened in a demo, the evidence was split: `latency.jsonl`, `turns.jsonl`, `transcript.json` and `audio.wav` in the call folder, and everything else (STT partials and finals with times, why a turn started or ended, what was sent to the LLM, what it answered, what went to the voice) only in the bot's console log. That log isn't kept with the call and mixes calls together.
+
+**Decided by Ronit:** record every step per call and add a command that prints it.
+
+**Changes:**
+- `agent/call_events.py`: `CallEventRecorder`, a Pipecat observer, writes `calls/<id>/events.jsonl`: VAD start/stop, STT partials and finals, Smart Turn scores, turn start/stop with the strategy that decided, the messages added to the LLM's context since its last request (the customer's turn, guard notes, tool results, system notes), the LLM's reply with its first-token time, tool calls, each text sent to the voice, when the agent's audio started and stopped, interruptions, errors, and the bot's own notes (a goodbye called off, a hang-up). Each frame is recorded once, at the hop that defines it (from the STT, into the LLM, into the voice). A failed write is logged and never breaks the call. The full system prompt isn't repeated: it's fixed per call (`agent/prompts.py`).
+- `evals/call_report.py`: prints a call as a timeline. Partials are folded into "×N, last: ..." unless `--partials`; each STT final shows how long after the customer stopped it came; each agent reply shows its latency split by stage (from `latency.jsonl`); each time the customer or agent starts talking shows the second in `audio.wav`. `--list` lists recent calls. Run it with no argument for the latest call.
+- "t" is the same clock everywhere: seconds since the call started.
+
+**Checks:** `tests/test_call_events_d66.py`, 6 tests: each step recorded once at the right hop, only new context messages per LLM request, tool calls, a failed write is harmless, the printed timeline. 318 passed, 5 skipped.
+
+**Not done yet:** checked on a live call. Calls made before D66 have no `events.jsonl`.
+
+## D67. Campaigns say what the product is, so the agent can answer questions (decided by Ronit)
+
+**Problem:** in the 10 Dec demo the customer asked "do you make the blenders yourselves, or buy them wholesale?" The agent had no product facts beyond the customer record (product name, dates), so it answered with end_call. Businesses had nowhere to describe their product.
+
+**Decided by Ronit:** a campaign has an "About the product" section with all four parts proposed: description and features, known issues with what to say, FAQs, and things never to promise. Phase 1 of three (Phase 2: agent setup, Phase 3: must-ask topics).
+
+**Changes:**
+- `campaigns.py`: `product` = {description (400 chars), issues [{issue, reply}] (up to 4), faqs [{q, a}] (up to 6), never [str] (up to 4)}, each line capped at 200 characters and flattened to one line like all business text (no new prompt sections, no long text). All optional; half-filled pairs and over-limit text are reported with the other problems. New campaigns start with none, so another business never inherits Acme's facts.
+- `db/database.py`: `campaign_versions.product` (JSON text, NULL = none), added to existing SQLite and Postgres tables on connect. Part of the version, so changing product info is a new version like any other change. A save that doesn't send the section (the local HTML page) keeps the current product info.
+- `agent/prompts.py`: an "### About the product" block inside the business's own section ("Facts from the company, for answering questions. Don't add to them."), only when there is product info. A new rule for every campaign: answer a product or company question from it; if it isn't there, say so, escalate with trigger "other" (the existing rule for questions it can't answer) and carry on. "A question is never a reason to end the call."
+- API and dashboard: the Campaign page has an "About the product" section with fixed slots, like topics and triggers; the API returns the limits.
+- The `acme-feedback` campaign got version 3 with demo product facts for the PowerBlend 600 (invented for the demo, editable on the Campaigns page). Versions 1 and 2 are unchanged; a JSON backup of all campaign versions was taken first.
+
+**Checks:** `tests/test_product_d67.py`, 11 tests: cleaning and limits, optional, new campaigns start empty, saved as a version and read back, a save without the section keeps it, old databases get the column, the prompt block and its absence, the question rule, the API. 329 passed, 5 skipped.
+
+**Not done yet:** a live call asking a product question. About 300-500 more prompt tokens with a full product section; latency not measured yet.
+
+## D68. Campaigns set how the agent comes across: voice and gender, tone, starting language, call length (decided by Ronit)
+
+**Problem:** only the agent's name could be set. The voice came from `.env`, the agent was always male (D62), the tone, the starting language (from each customer's record) and the call length (wrap up after 4 answers, about 4 minutes) were fixed in code for every business.
+
+**Decided by Ronit:** all four settings, tone as fixed presets rather than free text (free text would go into the prompt). Phase 2 of 3 (D67 was phase 1).
+
+**Changes:**
+- `campaigns.py`: `agent` = {gender, voice, tone, language, length}, fixed choices only:
+  - **voice:** Sarvam bulbul:v3 voices by gender, from Sarvam's voice list, kept to names Pipecat also knows: 14 male (shubh first, the voice used before) and 9 female (priya first, Sarvam's recommended female voice for Hindi). A voice must match the gender; a gender with no voice picked gets its first.
+  - **tone:** friendly (relaxed, chatty) · warm (the wording used before D68: "casual and warm, like a friendly support person") · formal ("aap" and "ji", complete sentences, no slang).
+  - **starting language:** follow each customer's record (as before) · always Hinglish · always English. The customer can still switch mid-call (D54).
+  - **call length:** standard (wrap-up note after 4 real answers, end_call forced after 6, time nudge at 4 min and hang-up at 6, as before) · short (2 and 4 answers, 2 and 3 min). The prompt's numbers ("about four questions", "two-to-four minute chat") follow.
+  - Versions from before D68 have no agent settings and get the defaults, which are exactly the old behaviour: no existing campaign changes until someone picks something.
+- `db/database.py`: `campaign_versions.agent` (JSON), added on connect; a save without it keeps the current settings.
+- The agent's gender sets its own Hindi verb forms everywhere: the prompt rule ("You are a woman: ... samajh gayi, main bata rahi hoon, karungi"), its examples, the scripted opener ("baat kar rahi hoon"), the "can't hear you" goodbye ("karungi") and the "didn't catch that" line ("paayi"). `CallState.gender`, `wrap_at`, `end_at` carry it through the call; `agent/guards.py` uses the call's limits.
+- `agent/services.py`: `make_tts(sarvam_voice=...)` uses the campaign's voice; `SARVAM_SPEAKER` in `.env` is now only the fallback. Cartesia and ElevenLabs keep their `.env` voice, so with those the gender only changes the grammar.
+- Dashboard: a "The agent" section with five dropdowns, labels from the API. Changing the gender picks that gender's recommended voice. The hint says to pick an agent name that matches; the name and gender aren't checked against each other.
+
+**Checks:** `tests/test_agent_setup_d68.py`, 14 tests: defaults equal the old behaviour, recommended voice per gender, only fixed choices, voice must match gender, voices are Sarvam's and Pipecat's, stored as a version and kept when not sent, the default prompt unchanged, a female/formal/short/English prompt, gendered scripted lines, fixed starting language, short calls wrap up sooner, the campaign's voice wins over `.env`, the API. 343 passed, 5 skipped.
+
+**Not done yet:** a live call with a female voice and a short campaign. Kabir (acme-feedback) is unchanged: male, shubh, warm, follows the customer, standard.
+
+## D69. Must-ask topics: covered before wrapping up, and flagged when a call missed one (decided by Ronit)
+
+**Problem:** every campaign topic counted the same: a background checklist the agent brings in "as openings appear", and wraps up without once the customer's main point is heard. A business couldn't say "this one we always need".
+
+**Decided by Ronit:** must-ask topics are listed first in the prompt with an instruction to cover them before wrapping up, and after the call any must-ask topic that wasn't covered is flagged ("prompt + missed flag", not live tracking during the call). Phase 3 of 3 (D67, D68).
+
+**Changes:**
+- `campaigns.py`: a topic can have `"must": true` (stored only when true, so versions from before compare equal and an unchanged form saves no new version). A call length limits them: at most 2 for a short call (it wraps up after about 2 answers), up to all 4 for standard. `must_ask(version)` and `missed_must_ask(version, feedback)`.
+- Prompt (`agent/prompts.py`): a "### Must ask before you wrap up" block ahead of the usual checklist ("Cover each of these before you say goodbye, at a natural opening once their own points are explored, and skip one only if they've already covered it or don't want to talk."). With no must-ask topics the section is exactly as before; with all four there's no empty checklist.
+- Wrap-up note (`agent/guards.py`): when the call reaches its wrap-up point it names the must-ask topics: "Don't open any new topic, except a must-ask topic you haven't covered yet (...): if one is left, ask about it briefly now." The forced end (END_AT) and "done", "safety" and "problem" are unchanged. `CallState.must_ask` carries the names.
+- **Missed flag:** the post-call extraction already sorts feedback into campaign topics. A must-ask topic with nothing extracted is "missed". Calls with no feedback (busy, declined, dropped, not extracted) aren't flagged: their outcome already explains it. Shown on the call's dashboard page ("Missed must-ask: ...") and by `evals/call_report.py`.
+- Dashboard: a "Must ask" checkbox on each topic, and a warning when more are ticked than the call length allows (the limit comes from the API).
+- The local HTML campaign page has no checkbox; saving there keeps each topic's flag.
+
+**Checks:** `tests/test_must_ask_d69.py`, 12 tests: stored only when true, the short-call limit, saved as a version and kept by the HTML page, the prompt block and its order, the prompt unchanged without must-ask, no empty checklist, the wrap-up note, the bot passes the names on, the missed flag and when it's not raised, the report line, the API. 355 passed, 5 skipped.
+
+**Not done yet:** no topic is must-ask in the Acme campaign (tick them on the Campaigns page). Not tried on a live call. "Covered" means the extraction found feedback on the topic, so a topic the agent asked about but the customer didn't answer still shows as missed.

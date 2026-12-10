@@ -18,6 +18,49 @@ NAME_MAX = 40           # topic names, company and agent name
 TEXT_MAX = 200          # "what to learn" and "escalate when"
 SEVERITIES = ("normal", "urgent")
 
+# About the product (D67): facts the agent answers from. Every field is optional.
+DESCRIPTION_MAX = 400   # what the product is and its main features
+MAX_ISSUES = 4          # known issues, each with what to say about it
+MAX_FAQS = 6            # questions customers ask, with the answer
+MAX_NEVER = 4           # things the agent must never promise or claim
+PRODUCT_LIMITS = {"description": DESCRIPTION_MAX, "issues": MAX_ISSUES, "faqs": MAX_FAQS, "never": MAX_NEVER}
+
+# How the agent comes across (D68). Fixed choices, never free text: tone and length change the
+# agent's instructions, so only wordings written and tested here can get into them.
+# Sarvam bulbul:v3 voices by gender, from Sarvam's voice list (docs.sarvam.ai, text-to-speech/voices),
+# keeping only names Pipecat also knows. The first of each is the default.
+VOICES = {
+    "male": ("shubh", "aditya", "rahul", "rohan", "amit", "dev", "ratan", "varun", "manan", "sumit",
+             "kabir", "aayan", "ashutosh", "advait"),
+    "female": ("priya", "ishita", "ritu", "neha", "pooja", "simran", "kavya", "shreya", "roopa"),
+}
+TONES = {
+    "friendly": "Friendly: relaxed and chatty",
+    "warm": "Warm-professional (as before)",
+    "formal": "Formal: polite, no slang",
+}
+LANGUAGES = {
+    "customer": "Follow each customer's record",
+    "hinglish": "Always start in Hinglish",
+    "english": "Always start in English",
+}
+# Real answers before the wrap-up note and before end_call is forced (agent/guards.py), when the
+# agent is told to wrap up and when it must hang up, and the numbers the prompt quotes.
+LENGTHS = {
+    "short": {"label": "Short: about 2 minutes", "wrap_at": 2, "end_at": 4, "soft_secs": 120, "hard_secs": 180,
+              "questions": "two", "minutes": "one-to-two", "max_minutes": "two"},
+    "standard": {"label": "Standard: about 4 minutes (as before)", "wrap_at": 4, "end_at": 6, "soft_secs": 240,
+                 "hard_secs": 360, "questions": "four", "minutes": "two-to-four", "max_minutes": "four"},
+}
+DEFAULT_AGENT = {"gender": "male", "voice": "shubh", "tone": "warm", "language": "customer", "length": "standard"}
+AGENT_OPTIONS = {  # for the dashboard's dropdowns
+    "genders": ["male", "female"],
+    "voices": {g: list(v) for g, v in VOICES.items()},
+    "tones": TONES, "languages": LANGUAGES,
+    "lengths": {k: v["label"] for k, v in LENGTHS.items()},
+    "must_max": {k: min(v["wrap_at"], MAX_TOPICS) for k, v in LENGTHS.items()},  # must-ask topics per length (D69)
+}
+
 # Always on, shown read-only on the Campaigns page. Its id is reserved.
 SAFETY_ID = "safety"
 SAFETY_BASE = "Anything involving burns, shocks, smoke, fire or injury"
@@ -82,8 +125,9 @@ def _unique_id(base: str, taken: set[str]) -> str:
 def validate(data: dict) -> dict:
     """Return a cleaned campaign version, or raise CampaignError listing every problem.
 
-    `data` has company, agent_name, topics [{name, learn, id?}], triggers [{when, severity, id?}].
-    Empty topic/trigger rows are ignored, so a form can post blank slots.
+    `data` has company, agent_name, topics [{name, learn, id?, must?}], triggers [{when, severity, id?}],
+    and optionally product {description, issues [{issue, reply}], faqs [{q, a}], never [str]} (D67).
+    Empty rows are ignored, so a form can post blank slots.
     """
     problems = []
     out = {"company": clean(data.get("company")), "agent_name": clean(data.get("agent_name"))}
@@ -107,7 +151,10 @@ def validate(data: dict) -> dict:
             problems.append(f"What to learn for \"{name}\" is over {TEXT_MAX} characters.")
         tid = _unique_id(slugify(t.get("id") or name), taken)
         taken.add(tid)
-        topics.append({"id": tid, "name": name, "learn": learn})
+        topic = {"id": tid, "name": name, "learn": learn}
+        if t.get("must"):
+            topic["must"] = True  # must ask (D69); left out when false, so older versions compare equal
+        topics.append(topic)
     if not topics:
         problems.append("Add at least one topic.")
     if len(topics) > MAX_TOPICS:
@@ -130,15 +177,116 @@ def validate(data: dict) -> dict:
     if len(triggers) > MAX_TRIGGERS:
         problems.append(f"At most {MAX_TRIGGERS} escalation triggers.")
 
+    product = validate_product(data.get("product"), problems)
+    agent = validate_agent(data.get("agent"), problems)
+    musts = sum(1 for t in topics if t.get("must"))
+    room = LENGTHS[agent["length"]]["wrap_at"]
+    if musts > room:
+        problems.append(f"A {agent['length']} call wraps up after about {room} answers, so at most {room} "
+                        f"topics can be must-ask.")
+
     if problems:
         raise CampaignError(problems)
-    out["topics"], out["triggers"] = topics, triggers
+    out["topics"], out["triggers"], out["product"], out["agent"] = topics, triggers, product, agent
+    return out
+
+
+def validate_agent(data: dict | None, problems: list[str]) -> dict:
+    """How the agent comes across (D68). Missing fields take the default (how it was before D68)."""
+    data = {k: v for k, v in (data or {}).items() if v not in (None, "")}
+    out = {**DEFAULT_AGENT, **{k: data[k] for k in DEFAULT_AGENT if k in data}}
+    if out["gender"] not in VOICES:
+        problems.append("The agent's voice must be male or female.")
+        out["gender"] = DEFAULT_AGENT["gender"]
+    if "voice" not in data:
+        out["voice"] = VOICES[out["gender"]][0]  # no voice picked: the gender's default
+    elif out["voice"] not in VOICES[out["gender"]]:
+        problems.append(f"\"{out['voice']}\" isn't one of the {out['gender']} voices.")
+        out["voice"] = VOICES[out["gender"]][0]
+    for key, options, what in (("tone", TONES, "Tone"), ("language", LANGUAGES, "Starting language"),
+                               ("length", LENGTHS, "Call length")):
+        if out[key] not in options:
+            problems.append(f"{what} must be one of: {', '.join(options)}.")
+            out[key] = DEFAULT_AGENT[key]
+    return out
+
+
+def agent_of(version: dict | None) -> dict:
+    """A version's agent settings, defaults filled in (versions from before D68 have none)."""
+    return {**DEFAULT_AGENT, **((version or {}).get("agent") or {})}
+
+
+def length_of(version: dict | None) -> dict:
+    return LENGTHS[agent_of(version)["length"]]
+
+
+def must_ask(version: dict | None) -> list[dict]:
+    """The topics the agent must cover before wrapping up (D69)."""
+    return [t for t in (version or {}).get("topics", []) if t.get("must")]
+
+
+def missed_must_ask(version: dict | None, feedback: dict | None) -> list[str]:
+    """Must-ask topics with nothing about them in the call's extracted feedback (D69): the names,
+    in campaign order. Only for calls with feedback: a busy or declined customer gave none, and
+    its outcome already says why."""
+    if not feedback or feedback.get("feedback_depth") == "none":
+        return []
+    covered = {t.get("topic") for t in feedback.get("topics") or []}
+    return [t["name"] for t in must_ask(version) if t["id"] not in covered]
+
+
+def empty_product() -> dict:
+    return {"description": "", "issues": [], "faqs": [], "never": []}
+
+
+def has_product(product: dict | None) -> bool:
+    return bool(product and (product.get("description") or product.get("issues")
+                             or product.get("faqs") or product.get("never")))
+
+
+def validate_product(data: dict | None, problems: list[str]) -> dict:
+    """About the product (D67), cleaned like the rest: one line per field, capped lengths.
+    Empty rows are ignored; a half-filled pair is a problem."""
+    data = data or {}
+    out = empty_product()
+    out["description"] = clean(data.get("description"))
+    if len(out["description"]) > DESCRIPTION_MAX:
+        problems.append(f"The product description must be {DESCRIPTION_MAX} characters or fewer.")
+
+    for key, a, b, what, label_a, label_b in (
+            ("issues", "issue", "reply", "known issue", "the issue", "what to say"),
+            ("faqs", "q", "a", "question", "the question", "the answer")):
+        for row in data.get(key) or []:
+            first, second = clean(row.get(a)), clean(row.get(b))
+            if not first and not second:
+                continue
+            if not first or not second:
+                problems.append(f"Each {what} needs both {label_a} and {label_b}.")
+                continue
+            if len(first) > TEXT_MAX or len(second) > TEXT_MAX:
+                problems.append(f"The {what} \"{first[:20]}…\" is over {TEXT_MAX} characters.")
+            out[key].append({a: first, b: second})
+        if len(out[key]) > PRODUCT_LIMITS[key]:
+            problems.append(f"At most {PRODUCT_LIMITS[key]} {what}s.")
+
+    for line in data.get("never") or []:
+        line = clean(line)
+        if not line:
+            continue
+        if len(line) > TEXT_MAX:
+            problems.append(f"\"Never promise\" line \"{line[:20]}…\" is over {TEXT_MAX} characters.")
+        out["never"].append(line)
+    if len(out["never"]) > MAX_NEVER:
+        problems.append(f"At most {MAX_NEVER} \"never promise\" lines.")
     return out
 
 
 def content_of(version: dict) -> dict:
     """The fields that define a version, for "did anything change?" checks."""
-    return {k: version[k] for k in ("company", "agent_name", "topics", "triggers")}
+    out = {k: version[k] for k in ("company", "agent_name", "topics", "triggers")}
+    out["product"] = version.get("product") or empty_product()
+    out["agent"] = agent_of(version)
+    return out
 
 
 def default_version() -> dict:
