@@ -77,7 +77,7 @@ export function CallsPage() {
   for (const k of FILTER_KEYS) { const v = params.get(k); if (v) query.set(k, v) }
   const filters = query.toString()
   query.set('page', String(page))
-  const { data, error, isPending, isFetching } = useApiQuery<CallsResponse>(`/api/calls?${query}`)
+  const { data, error, isPending, isFetching } = useApiQuery<CallsResponse>(`/api/calls?${query}`, { keepPrevious: true })
   const blob = useApiBlob()
   const [exporting, setExporting] = useState(false)
 

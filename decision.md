@@ -1490,3 +1490,22 @@ Tests: 279 passed, 5 skipped.
 **Checks:** `tests/test_dashboard_d70.py`, 10 tests: `/api/me` doesn't run the overview, connections are reused, paging, every filter and search, date ranges, CSV export with formula cells defused, calls per day, recording and timeline only for the owner, odd ids never reach the filesystem, retry only for failed calls. Updated tests for the paged `/api/calls`. 365 passed, 5 skipped. Every page checked in Chrome against the live data.
 
 **Not done yet:** moving the database (and the API when deployed) to Mumbai (`ap-south-1`) to cut the remaining round trips; recordings only exist for calls made on this machine (Pipecat Cloud calls would need cloud storage); escalation alerts (email or Slack); a phone-width check.
+
+## D71. The overview loads in about 0.2-0.3 s instead of 2.3 s (decided by Ronit: "work on that")
+
+**Problem:** after D70 the overview still took a few seconds. Measured: 24 queries in a row, each a round trip to Neon in Singapore (75-280 ms), 11 of them for the KPI numbers alone; each request also ended with a COMMIT; and a page load needed 9 connections at once while the pool kept 8, so one fresh connection (about 0.4 s) was opened on every load.
+
+**Changes:**
+- `web/queries.py` `overview()`: the 11 numbers in one query (a CTE of the scope's calls and their feedback, one SELECT of counts). Tests check it gives the same numbers as the old one-by-one queries.
+- `web/app.py` `in_parallel()`: the overview's 8 independent pieces (scope, numbers + calls per day, topics, issue categories, open issues, outcomes, callbacks, recent calls) run side by side, each on its own pooled connection; the calls page runs its scope and search side by side. An unknown campaign or version in the URL still means "all" (recomputed in that rare case).
+- Calls page: rows and total in one query (`COUNT(*) OVER ()`); every campaign version it needs in one query.
+- `/api/me`: one query, demo flag included.
+- `db.connect(read_only=True)`: read-only requests run without a transaction, so no COMMIT round trip.
+- Connection pool default 12 (`DB_POOL_SIZE`).
+- Dashboard: while a changed filter or date range loads, the current numbers stay on screen (faded) instead of placeholders.
+
+**Measured in Chrome (dev server):** overview API 0.21-0.30 s (was about 2.3 s), calls page about 0.19 s, `/api/me` about 0.1 s; data on screen about 1 s after the page starts loading. The remaining 0.7-0.8 s before the first API call is the dev server's 59 unbundled files and Clerk's login token; a production build should cut it, but it isn't measured yet (the `vite preview` server didn't forward API calls).
+
+**Checks:** `tests/test_speed_d71.py`, 10 tests. 375 passed, 5 skipped.
+
+**Not done yet:** a measured production build; moving the database to Mumbai (`ap-south-1`); Neon suspends an idle database after 5 minutes, so the first load after a quiet spell is slower.

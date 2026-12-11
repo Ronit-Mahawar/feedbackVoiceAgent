@@ -12,6 +12,7 @@ The overview, escalations and API take ?campaign=<id>&version=<n> to narrow to o
 """
 import csv
 import io
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import secrets
@@ -401,24 +402,62 @@ def _own_ticket(conn, ticket: str, owner: str) -> dict:
 
 @api.get("/me")
 def api_me(user: dict = Depends(require_user)):
-    with connect() as conn:
-        setup = q.setup_status(conn, user["email"])
-        # is_demo is one query now; it used to run the whole overview on every page load (D70)
-        return {**user, "is_demo": q.is_demo(conn), "has_campaigns": setup["campaigns"] > 0, "setup": setup}
+    with connect(read_only=True) as conn:
+        setup = q.setup_status(conn, user["email"])  # one round trip, demo flag included (D70, D71)
+    demo = setup.pop("demo")
+    return {**user, "is_demo": demo, "has_campaigns": setup["campaigns"] > 0, "setup": setup}
+
+
+# Independent queries of one page run at the same time, each on its own pooled connection (D71).
+# Every query is a round trip to the database (about 100 ms from India to Neon in Singapore), so
+# a page that needed 24 of them in a row took over 2 s; side by side it takes about the slowest.
+_DB_THREADS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="db")
+
+
+def in_parallel(tasks: dict) -> dict:
+    """{"name": fn(conn)} -> {"name": result}, each task with its own connection."""
+    def run(fn):
+        with connect(read_only=True) as conn:  # these tasks only read
+            return fn(conn)
+    futures = {name: _DB_THREADS.submit(run, fn) for name, fn in tasks.items()}
+    return {name: f.result() for name, f in futures.items()}
+
+
+def _query_scope(owner: str, campaign: str | None, version: int | None, days: int | None) -> dict:
+    """The filter the queries need, without the database. Safe to use before get_scope() has
+    validated the campaign: every query is limited to the owner's campaigns anyway."""
+    out = {"owner": owner, "campaign": campaign, "version": version if campaign else None}
+    if since_of(days):
+        out["since"] = since_of(days)
+    return out
+
+
+def _overview_parts(qs: dict) -> dict:
+    """The overview's independent pieces; with get_scope that's 8, one per pooled connection."""
+    return {
+        "overview": lambda c: (q.overview(c, qs), q.calls_per_day(c, qs)),
+        "topics": lambda c: topic_rows(q.topic_sentiment(c, qs))[0],
+        "issue_categories": lambda c: q.issue_categories(c, qs),
+        "open_issues": lambda c: q.open_issues(c, scope=qs),
+        "outcomes": lambda c: q.outcomes(c, qs),
+        "callbacks": lambda c: q.callbacks(c, qs),
+        "calls": lambda c: q.recent_calls(c, 10, qs),
+    }
 
 
 @api.get("/overview")
 def api_overview(campaign: str | None = None, version: int | None = None, days: int | None = None,
                  owner: str = Depends(owner_of)):
-    with connect() as conn:
-        scope = get_scope(conn, campaign, version, owner, days)
-        ov = q.overview(conn, scope)
-        topics, _ = topic_rows(q.topic_sentiment(conn, scope))
-        return {"overview": ov, "scope": scope, "sentiment_parts": sentiment_bar(ov),
-                "outcomes": q.outcomes(conn, scope), "topics": topics,
-                "issue_categories": q.issue_categories(conn, scope),
-                "open_issues": q.open_issues(conn, scope=scope), "calls": q.recent_calls(conn, 10, scope),
-                "callbacks": q.callbacks(conn, scope), "per_day": q.calls_per_day(conn, scope)}
+    qs = _query_scope(owner, campaign, version, days)
+    r = in_parallel({"scope": lambda c: get_scope(c, campaign, version, owner, days), **_overview_parts(qs)})
+    scope = r["scope"]
+    if (scope["campaign"], scope["version"]) != (qs["campaign"], qs["version"]):
+        # an unknown campaign or version in the URL means "all": redo the numbers for that
+        r.update(in_parallel(_overview_parts(_query_scope(owner, scope["campaign"], scope["version"], days))))
+    ov, per_day = r["overview"]
+    return {"overview": ov, "scope": scope, "sentiment_parts": sentiment_bar(ov), "outcomes": r["outcomes"],
+            "topics": r["topics"], "issue_categories": r["issue_categories"], "open_issues": r["open_issues"],
+            "calls": r["calls"], "callbacks": r["callbacks"], "per_day": per_day}
 
 
 def _call_filters(conn, owner, campaign, version, days, outcome, sentiment, status, search):
@@ -428,14 +467,11 @@ def _call_filters(conn, owner, campaign, version, days, outcome, sentiment, stat
 
 
 def _with_missed(conn, calls: list[dict]) -> list[dict]:
-    """Each call's missed must-ask topics (D69), looking up each campaign version once."""
-    versions: dict = {}
+    """Each call's missed must-ask topics (D69); every campaign version in one round trip (D71)."""
+    versions = db.campaign_versions_by_key(conn, {(c.get("campaign_id"), c.get("campaign_version")) for c in calls})
     for c in calls:
-        key = (c.get("campaign_id"), c.get("campaign_version"))
-        if key not in versions:
-            versions[key] = db.get_campaign_version(conn, *key) if key[0] else None
         fb = {"feedback_depth": c.get("feedback_depth"), "topics": c.get("topics")} if c.get("feedback_depth") else None
-        c["missed_must_ask"] = cmp.missed_must_ask(versions[key], fb)
+        c["missed_must_ask"] = cmp.missed_must_ask(versions.get((c.get("campaign_id"), c.get("campaign_version"))), fb)
     return calls
 
 
@@ -445,10 +481,22 @@ def api_calls(campaign: str | None = None, version: int | None = None, days: int
               search: str | None = None, page: int = 1, per_page: int = 25, owner: str = Depends(owner_of)):
     """The Calls page (D70): filters, search, paging."""
     per_page = max(1, min(per_page, 100))
-    with connect() as conn:
-        scope, f = _call_filters(conn, owner, campaign, version, days, outcome, sentiment, status, search)
-        found = q.search_calls(conn, scope, **f, limit=per_page, offset=(max(page, 1) - 1) * per_page)
-        _with_missed(conn, found["calls"])
+    f = {"outcome": outcome or None, "sentiment": sentiment or None, "status": status or None,
+         "text": (search or "").strip()[:80] or None}
+    offset = (max(page, 1) - 1) * per_page
+
+    def calls_for(qs):
+        def run(c):
+            found = q.search_calls(c, qs, **f, limit=per_page, offset=offset)
+            _with_missed(c, found["calls"])
+            return found
+        return run
+
+    qs = _query_scope(owner, campaign, version, days)
+    r = in_parallel({"scope": lambda c: get_scope(c, campaign, version, owner, days), "found": calls_for(qs)})
+    scope, found = r["scope"], r["found"]
+    if (scope["campaign"], scope["version"]) != (qs["campaign"], qs["version"]):
+        found = in_parallel({"found": calls_for(_query_scope(owner, scope["campaign"], scope["version"], days))})["found"]
     return {**found, "page": max(page, 1), "per_page": per_page, "scope": scope,
             "outcomes": q.OUTCOME_LABELS, "ranges": list(RANGES)}
 

@@ -280,7 +280,7 @@ _PG_READY: set[str] = set()  # schema created once per process, not on every req
 # Idle connections wait here for the next request; one idle longer than _POOL_IDLE_SECS is
 # dropped instead of reused, because Neon suspends an idle database (5 minutes by default) and
 # that closes its connections. Each request still gets a connection of its own.
-_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "4"))
+_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "12"))  # a page load needs 9 at once (D71); spare room
 _POOL_IDLE_SECS = float(os.getenv("DB_POOL_IDLE_SECS", "240"))
 _BACKFILL_EVERY_SECS = 300
 _pool: dict[str, list[tuple["PostgresConn", float]]] = {}
@@ -325,10 +325,12 @@ def _setup(conn) -> None:
 
 
 @contextmanager
-def connect(path: Path | None = None, url: str | None = None):
+def connect(path: Path | None = None, url: str | None = None, read_only: bool = False):
     """Open the DB, create tables, auto-seed customers on first use, commit on exit.
 
     Postgres if `url` is given or DATABASE_URL is set (and no explicit SQLite `path`).
+    `read_only` (D71): for requests that only read. On Postgres their queries run without a
+    transaction, so there's no COMMIT at the end: one round trip less per request.
     """
     url = url or (None if path else database_url())
     if url:
@@ -342,12 +344,15 @@ def connect(path: Path | None = None, url: str | None = None):
                 _backfill(conn)  # cheap, but three round trips: not on every request
                 _last_backfill[url] = time.monotonic()
             conn.commit()
+            if read_only:
+                conn.raw.autocommit = True
         except Exception:
             conn.close()
             raise
         try:
             yield conn
-            conn.commit()
+            if not read_only:
+                conn.commit()
         except BaseException:
             try:
                 conn.raw.rollback()
@@ -355,6 +360,11 @@ def connect(path: Path | None = None, url: str | None = None):
                 pass
             raise
         finally:
+            if read_only and not conn.raw.closed:
+                try:
+                    conn.raw.autocommit = False  # pooled connections go back as they came
+                except Exception:  # noqa: BLE001  _give_back closes a broken one
+                    pass
             _give_back(url, conn)
         return
     else:
@@ -542,6 +552,18 @@ def get_campaign_version(conn, campaign_id: str, version: int) -> dict | None:
     row = conn.execute("""SELECT v.*, c.name FROM campaign_versions v JOIN campaigns c ON c.id = v.campaign_id
                           WHERE v.campaign_id = ? AND v.version = ?""", (campaign_id, version)).fetchone()
     return _version(row) if row else None
+
+
+def campaign_versions_by_key(conn, keys) -> dict:
+    """{(campaign_id, version): version} for several versions in one round trip (D71)."""
+    keys = {k for k in keys if k[0]}
+    if not keys:
+        return {}
+    ids = sorted({k[0] for k in keys})
+    rows = conn.execute(f"""SELECT v.*, c.name FROM campaign_versions v JOIN campaigns c ON c.id = v.campaign_id
+                            WHERE v.campaign_id IN ({", ".join("?" * len(ids))})""", ids).fetchall()
+    found = {(r["campaign_id"], r["version"]): r for r in rows}
+    return {k: _version(found[k]) for k in keys if k in found}
 
 
 def latest_campaign_version(conn, campaign_id: str) -> dict | None:

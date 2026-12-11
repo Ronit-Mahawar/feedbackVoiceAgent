@@ -100,7 +100,7 @@ export function OverviewPage() {
   const qs = useScopeQuery()
   const [params] = useSearchParams()
   const me = useApiQuery<Me>('/api/me')
-  const { data, error, isPending } = useApiQuery<OverviewResponse>(`/api/overview${qs}`)
+  const { data, error, isPending, isPlaceholderData } = useApiQuery<OverviewResponse>(`/api/overview${qs}`, { keepPrevious: true })
   if (isPending) return <Loading />
   if (error) return <AccessProblem error={error} />
   const { overview: ov, scope } = data
@@ -126,6 +126,7 @@ export function OverviewPage() {
       {setupLeft && <GetStarted setup={setup} />}
       <ScopeFilter scope={scope}><RangeFilter /></ScopeFilter>
 
+      <div className={cn('space-y-6 transition-opacity', isPlaceholderData && 'opacity-60')} aria-busy={isPlaceholderData}>
       <section className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
         <Kpi label="Calls" value={ov.calls}
           note={<>{ex.done ?? 0} extracted · {ex.skipped ?? 0} skipped{ex.failed ? ` · ${ex.failed} failed` : ''}</>} />
@@ -262,6 +263,7 @@ export function OverviewPage() {
             </Table>
           ) : <Empty>No calls yet. Try one from <Link className="text-brand hover:underline" to="/talk">Test call</Link>.</Empty>}
         </Panel>
+      </div>
       </div>
     </>
   )

@@ -1,7 +1,7 @@
 // Talks to the FastAPI JSON API (web/app.py). Every request carries the Clerk session token;
 // the API checks it and the email allow-list (web/auth.py).
 import { useAuth } from '@clerk/react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback } from 'react'
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? ''
@@ -83,9 +83,15 @@ export function saveBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-export function useApiQuery<T>(path: string) {
+/** `keepPrevious` (D71): while a changed filter loads, keep showing what's on screen instead of
+ *  going back to placeholders. Only for pages whose key changes by filters, not by record. */
+export function useApiQuery<T>(path: string, { keepPrevious = false }: { keepPrevious?: boolean } = {}) {
   const api = useApi()
-  return useQuery({ queryKey: [path], queryFn: () => api<T>(path) })
+  return useQuery({
+    queryKey: [path],
+    queryFn: () => api<T>(path),
+    placeholderData: keepPrevious ? keepPreviousData : undefined,
+  })
 }
 
 /** A write that refreshes every cached read afterwards (the data is small). */
