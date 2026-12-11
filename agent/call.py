@@ -14,7 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import campaigns as cmp  # noqa: E402
-from db.database import connect, get_customer, latest_campaign_version, list_customers  # noqa: E402
+from db.database import (campaign_owner, connect, get_company, get_customer, get_product,  # noqa: E402
+                         latest_campaign_version, list_customers)
 from language import ENGLISH, HINGLISH, say_digits  # noqa: E402,F401  (say_digits: re-exported)
 from language import name as language_name  # noqa: E402
 
@@ -35,13 +36,19 @@ def load_customer(customer_id: str) -> dict:
 
 
 def load_campaign(customer: dict) -> dict:
-    """The latest version of the customer's campaign. The call keeps this version to the end,
-    even if the business saves a new one mid-call (D37)."""
-    with connect() as conn:
+    """What the call runs with (D37, D72): the latest version of the customer's campaign, kept
+    to the end of the call even if the business saves a new one, filled in from the company
+    (name, support contact, agent settings) and the customer's product in the catalogue."""
+    with connect(read_only=True) as conn:
         cv = latest_campaign_version(conn, customer.get("campaign_id") or cmp.DEFAULT_CAMPAIGN_ID)
-    if cv is None:
-        raise NotCallable(f"Campaign {customer.get('campaign_id')!r} not found - refusing to dial.")
-    return cv
+        if cv is None:
+            raise NotCallable(f"Campaign {customer.get('campaign_id')!r} not found - refusing to dial.")
+        _, owner = campaign_owner(conn, cv["campaign_id"])
+        company = get_company(conn, owner)
+        product = get_product(conn, customer.get("product_id"))
+    if product:
+        customer["product"] = product["name"]  # the opener and the facts say the catalogue's name
+    return cmp.effective_version(cv, company, product)
 
 
 @dataclass
@@ -63,6 +70,7 @@ class CallState:
     wrap_at: int | None = None            # the campaign's call length (D68); None = guards' defaults
     end_at: int | None = None
     must_ask: list[str] = field(default_factory=list)  # the campaign's must-ask topic names (D69)
+    context: dict = field(default_factory=dict)  # what the agent was told about company and product (D72)
 
     def to_dict(self) -> dict:
         return asdict(self)

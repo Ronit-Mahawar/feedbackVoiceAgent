@@ -59,8 +59,7 @@ def setup_status(conn, owner: str) -> dict:
     """What a workspace has set up so far, for the getting-started steps (D70). One query."""
     row = conn.execute("""
         SELECT (SELECT COUNT(*) FROM campaigns WHERE owner = ?),
-               (SELECT COUNT(*) FROM campaign_versions v JOIN campaigns k ON k.id = v.campaign_id
-                 WHERE k.owner = ? AND v.product IS NOT NULL),
+               (SELECT COUNT(*) FROM products p WHERE p.owner = ? AND p.facts IS NOT NULL),  -- D72
                (SELECT COUNT(*) FROM customers u JOIN campaigns k ON k.id = u.campaign_id
                  WHERE k.owner = ? AND u.consented = 1),
                (SELECT COUNT(*) FROM calls c JOIN campaigns k ON k.id = c.campaign_id WHERE k.owner = ?),
@@ -270,6 +269,7 @@ def call_detail(conn, call_id: str) -> dict | None:
         return None
     call = dict(row)
     call["turns"] = json.loads(call["turns"])
+    call["context"] = json.loads(call["context"]) if call.get("context") else None  # what the agent knew (D72)
     call["outcome_label"] = OUTCOME_LABELS.get(call["outcome"], call["outcome"] or "-")
     fb = conn.execute("SELECT * FROM feedback WHERE call_id = ?", (call_id,)).fetchone()
     if fb:

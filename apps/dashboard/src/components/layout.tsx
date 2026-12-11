@@ -2,7 +2,7 @@ import { UserButton } from '@clerk/react'
 import { NavLink, Outlet } from 'react-router'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Skeleton } from '@/components/ui/skeleton'
-import { LayoutDashboard, Megaphone, Mic, PhoneCall, TriangleAlert, Users, type LucideIcon } from 'lucide-react'
+import { Building2, LayoutDashboard, Megaphone, Mic, PhoneCall, TriangleAlert, Users, type LucideIcon } from 'lucide-react'
 import { ApiError, useApiQuery } from '@/lib/api'
 import type { Me } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -31,6 +31,7 @@ const groups: { title: string; items: NavItem[] }[] = [
     { to: '/escalations', label: 'Escalations', icon: TriangleAlert },
   ] },
   { title: 'Setup', items: [
+    { to: '/company', label: 'Company', icon: Building2 },
     { to: '/campaigns', label: 'Campaigns', icon: Megaphone },
     { to: '/customers', label: 'Customers', icon: Users },
   ] },

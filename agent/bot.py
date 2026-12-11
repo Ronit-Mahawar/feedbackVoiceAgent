@@ -263,7 +263,8 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     state = CallState(customer=customer, campaign_id=cv["campaign_id"], campaign_version=cv["version"],
                       language=lang.start_language(customer, cv), gender=agent["gender"],
                       wrap_at=length["wrap_at"], end_at=length["end_at"],
-                      must_ask=[t["name"] for t in cmp.must_ask(cv)])
+                      must_ask=[t["name"] for t in cmp.must_ask(cv)],
+                      context=cmp.call_context(cv))
     stt, tts = make_stt(), make_tts(sarvam_voice=agent["voice"])
     system_prompt = build_system_prompt(customer, cv)
     llm = make_llm(system_prompt)

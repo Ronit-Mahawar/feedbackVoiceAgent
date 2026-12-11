@@ -8,7 +8,7 @@ import { AccessProblem, Loading } from '@/components/layout'
 import { TicketStatus } from '@/components/ticket-status'
 import { Badge } from '@/components/ui/badge'
 import { useApiQuery } from '@/lib/api'
-import type { CallDetail } from '@/lib/types'
+import type { CallContext, CallDetail } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 function Facts({ rows }: { rows: [string, React.ReactNode][] }) {
@@ -145,6 +145,8 @@ export function CallPage() {
             </div>
           </>}
 
+          {call.context && <AgentKnew ctx={call.context} />}
+
           {call.latency && <>
             <SectionTitle>Response latency</SectionTitle>
             <Facts rows={[['Median', `${call.latency.median} ms`], ['p90', `${call.latency.p90} ms`],
@@ -154,4 +156,21 @@ export function CallPage() {
       </div>
     </>
   )
+}
+
+/** The company and product details this call ran with, kept even if they're edited later (D72). */
+function AgentKnew({ ctx }: { ctx: CallContext }) {
+  const p = ctx.product
+  const parts = [p.issues.length && plural(p.issues.length, 'known issue'), p.faqs.length && plural(p.faqs.length, 'FAQ'),
+    p.never.length && `${p.never.length} never-promise`].filter(Boolean).join(' · ')
+  return <>
+    <SectionTitle>What the agent was told</SectionTitle>
+    <Facts rows={[
+      ['Company', ctx.company ?? '-'],
+      ['Agent', `${ctx.agent_name ?? '-'} · ${ctx.agent.gender} voice (${ctx.agent.voice})`],
+      ['Product', ctx.product_name ?? 'Not linked to a product'],
+      ['Product facts', p.description || parts ? <>{p.description}{parts && <div className="text-xs text-muted-foreground">{parts}</div>}</> : 'None'],
+      ['Support contact', ctx.support_contact || '-'],
+    ]} />
+  </>
 }

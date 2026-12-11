@@ -54,6 +54,22 @@ CREATE TABLE IF NOT EXISTS campaign_versions (
     PRIMARY KEY (campaign_id, version)
 );
 
+CREATE TABLE IF NOT EXISTS companies (
+    owner           TEXT PRIMARY KEY,            -- the workspace's email (D53); one company each (D72)
+    name            TEXT NOT NULL,
+    support_contact TEXT,                        -- what the agent may give out
+    agent           TEXT,                        -- JSON: the agent's default name and settings
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS products (
+    id          TEXT PRIMARY KEY,
+    owner       TEXT NOT NULL,                   -- the workspace (D72)
+    name        TEXT NOT NULL,
+    facts       TEXT,                            -- JSON: description, issues, faqs, never (D67)
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS customers (
     id             TEXT PRIMARY KEY,
     name           TEXT NOT NULL,
@@ -133,6 +149,8 @@ _ADDED_COLUMNS = [
     ("campaigns", "owner", "TEXT"),  # lowercase email of the workspace it belongs to (D53)
     ("campaign_versions", "product", "TEXT"),  # JSON: about the product (D67); NULL = none given
     ("campaign_versions", "agent", "TEXT"),    # JSON: voice, tone, language, length (D68); NULL = defaults
+    ("customers", "product_id", "TEXT"),       # the product in the company's catalogue (D72)
+    ("calls", "context", "TEXT"),              # JSON: what the agent was told about company and product (D72)
 ]
 
 
@@ -418,15 +436,17 @@ def upsert_call(conn, call: dict) -> None:
     """Idempotent: re-ingesting the same call updates it instead of duplicating."""
     conn.execute(
         """INSERT INTO calls (id, customer_id, channel, duration_s, outcome, callback_time, turns,
-                              campaign_id, campaign_version, latency)
+                              campaign_id, campaign_version, latency, context)
            VALUES (:id, :customer_id, :channel, :duration_s, :outcome, :callback_time, :turns,
-                   :campaign_id, :campaign_version, :latency)
+                   :campaign_id, :campaign_version, :latency, :context)
            ON CONFLICT(id) DO UPDATE SET outcome=excluded.outcome, duration_s=excluded.duration_s,
                callback_time=excluded.callback_time, turns=excluded.turns,
                campaign_id=COALESCE(excluded.campaign_id, calls.campaign_id),
                campaign_version=COALESCE(excluded.campaign_version, calls.campaign_version),
-               latency=COALESCE(excluded.latency, calls.latency)""",
+               latency=COALESCE(excluded.latency, calls.latency),
+               context=COALESCE(excluded.context, calls.context)""",
         {"campaign_id": None, "campaign_version": None, **call,
+         "context": json.dumps(call["context"], ensure_ascii=False) if call.get("context") else None,
          "turns": json.dumps(call["turns"], ensure_ascii=False),
          # Kept in the database because on Pipecat Cloud the call's files are gone once the
          # session ends (D47).
@@ -490,7 +510,9 @@ def _version(row) -> dict:
     v = dict(row)
     v["topics"], v["triggers"] = json.loads(v["topics"]), json.loads(v["triggers"])
     v["product"] = {**cmp.empty_product(), **json.loads(v["product"])} if v.get("product") else cmp.empty_product()
-    v["agent"] = cmp.agent_of({"agent": json.loads(v["agent"]) if v.get("agent") else None})
+    # NULL: the company's agent settings (D72; before D72 it meant the defaults, which a
+    # company created from an existing campaign starts with)
+    v["agent"] = cmp.agent_of({"agent": json.loads(v["agent"])}) if v.get("agent") else None
     return v
 
 
@@ -520,7 +542,7 @@ def _insert_version(conn, campaign_id: str, number: int, v: dict) -> None:
         (campaign_id, number, v["company"], v["agent_name"],
          json.dumps(v["topics"], ensure_ascii=False), json.dumps(v["triggers"], ensure_ascii=False),
          json.dumps(v["product"], ensure_ascii=False) if cmp.has_product(v.get("product")) else None,
-         json.dumps(cmp.agent_of(v))))
+         json.dumps(cmp.agent_of(v)) if v.get("agent") else None))
 
 
 def save_campaign_version(conn, campaign_id: str, data: dict) -> int:
@@ -534,8 +556,8 @@ def save_campaign_version(conn, campaign_id: str, data: dict) -> int:
     if data.get("product") is None:
         # A form without the product section (the local HTML page) keeps what's there (D67).
         data = {**data, "product": current["product"]}
-    if data.get("agent") is None:
-        data = {**data, "agent": current["agent"]}  # likewise the agent settings (D68)
+    if data.get("agent") is None and "use_company_agent" not in data:
+        data = {**data, "agent": current["agent"], "use_company_agent": current["agent"] is None}  # (D68, D72)
     if data.get("topics") and not any("must" in t for t in data["topics"]):
         # No must-ask flags sent at all (the local HTML page): keep each topic's flag (D69).
         must = {t["id"] for t in current["topics"] if t.get("must")}
@@ -611,7 +633,7 @@ def customer_owner(conn, customer_id: str) -> tuple[bool, str | None]:
     return (row is not None, row["owner"] if row else None)
 
 
-CUSTOMER_FIELDS = ("name", "phone", "product", "consented", "language_hint", "campaign_id")
+CUSTOMER_FIELDS = ("name", "phone", "product", "product_id", "consented", "language_hint", "campaign_id")
 
 
 def add_customer(conn, data: dict) -> str:
@@ -650,3 +672,105 @@ def set_customer_campaign(conn, customer_id: str, campaign_id: str) -> bool:
 def calls_needing_extraction(conn) -> list[str]:
     return [r[0] for r in conn.execute(
         "SELECT id FROM calls WHERE extraction_status IN ('pending', 'failed') ORDER BY id")]
+
+
+# ---------- the company and its products (D72) ----------
+
+def get_company(conn, owner: str | None) -> dict | None:
+    if not owner:
+        return None
+    row = conn.execute("SELECT * FROM companies WHERE owner = ?", (owner,)).fetchone()
+    if row is None:
+        return None
+    c = dict(row)
+    c["agent"] = json.loads(c["agent"]) if c.get("agent") else {}
+    return c
+
+
+def save_company(conn, owner: str, company: dict) -> None:
+    """Create or replace the workspace's company (validated by campaigns.validate_company)."""
+    conn.execute("""INSERT INTO companies (owner, name, support_contact, agent) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(owner) DO UPDATE SET name = excluded.name,
+                        support_contact = excluded.support_contact, agent = excluded.agent,
+                        updated_at = excluded.updated_at""",
+                 (owner, company["name"], company.get("support_contact") or None,
+                  json.dumps(company.get("agent") or {}, ensure_ascii=False)))
+
+
+def _product(row) -> dict:
+    p = dict(row)
+    p["facts"] = {**cmp.empty_product(), **json.loads(p["facts"])} if p.get("facts") else cmp.empty_product()
+    return p
+
+
+def list_products(conn, owner: str) -> list[dict]:
+    """The catalogue, with how many of the workspace's customers bought each product."""
+    return [_product(r) for r in conn.execute("""
+        SELECT p.*, (SELECT COUNT(*) FROM customers u WHERE u.product_id = p.id) AS customers
+        FROM products p WHERE p.owner = ? ORDER BY LOWER(p.name)""", (owner,))]
+
+
+def get_product(conn, product_id: str | None) -> dict | None:
+    if not product_id:
+        return None
+    row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+    return _product(row) if row else None
+
+
+def product_named(conn, owner: str, name: str) -> dict | None:
+    row = conn.execute("SELECT * FROM products WHERE owner = ? AND LOWER(name) = LOWER(?)",
+                       (owner, name.strip())).fetchone()
+    return _product(row) if row else None
+
+
+def create_product(conn, owner: str, product: dict) -> str:
+    pid = "pr_" + secrets.token_hex(4)
+    while conn.execute("SELECT 1 FROM products WHERE id = ?", (pid,)).fetchone():
+        pid = "pr_" + secrets.token_hex(4)
+    facts = product.get("facts")
+    conn.execute("INSERT INTO products (id, owner, name, facts) VALUES (?, ?, ?, ?)",
+                 (pid, owner, product["name"],
+                  json.dumps(facts, ensure_ascii=False) if cmp.has_product(facts) else None))
+    return pid
+
+
+def update_product(conn, product_id: str, product: dict) -> None:
+    facts = product.get("facts")
+    conn.execute("UPDATE products SET name = ?, facts = ? WHERE id = ?",
+                 (product["name"], json.dumps(facts, ensure_ascii=False) if cmp.has_product(facts) else None,
+                  product_id))
+    # customers show the product's current name (the call keeps its own snapshot)
+    conn.execute("UPDATE customers SET product = ? WHERE product_id = ?", (product["name"], product_id))
+
+
+def delete_product(conn, product_id: str) -> None:
+    conn.execute("UPDATE customers SET product_id = NULL WHERE product_id = ?", (product_id,))
+    conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
+
+
+def seed_company(conn, owner: str) -> dict | None:
+    """A workspace from before D72 gets its company from its oldest campaign's latest version
+    (name, agent name and settings) and a catalogue from its customers' product names. Returns
+    the company, or None when the workspace has no campaign yet. Runs once: it does nothing
+    when the company exists."""
+    company = get_company(conn, owner)
+    if company:
+        return company
+    row = conn.execute("SELECT id FROM campaigns WHERE owner = ? ORDER BY created_at, id LIMIT 1",
+                       (owner,)).fetchone()
+    if row is None:
+        return None
+    v = latest_campaign_version(conn, row[0])
+    save_company(conn, owner, {"name": v["company"], "support_contact": "",
+                               "agent": {"name": v["agent_name"], **cmp.agent_of(v)}})
+    names: dict[str, str] = {}
+    for r in conn.execute("""SELECT u.id, u.product FROM customers u JOIN campaigns k ON k.id = u.campaign_id
+                             WHERE k.owner = ? AND u.product IS NOT NULL AND u.product_id IS NULL""", (owner,)):
+        key = r["product"].strip().lower()
+        if not key:
+            continue
+        if key not in names:
+            existing = product_named(conn, owner, r["product"])
+            names[key] = existing["id"] if existing else create_product(conn, owner, {"name": r["product"].strip()})
+        conn.execute("UPDATE customers SET product_id = ? WHERE id = ?", (names[key], r["id"]))
+    return get_company(conn, owner)

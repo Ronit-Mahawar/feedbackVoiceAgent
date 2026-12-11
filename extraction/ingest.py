@@ -82,12 +82,15 @@ def ingest_call(call_dir: Path, extractor: Callable | None = None, do_extract: b
         if customer is None:
             raise ValueError(f"{call_id}: unknown customer {raw['customer_id']}")
         cv = call_campaign(conn, state, customer)
+        if (state.get("context") or {}).get("company"):
+            cv = {**cv, "company": state["context"]["company"]}  # the name the agent used (D72)
         upsert_call(conn, {
             "id": call_id, "customer_id": customer["id"], "channel": raw.get("channel", "unknown"),
             "duration_s": raw.get("duration_s"), "outcome": state.get("outcome"),
             "callback_time": state.get("callback_time"), "turns": turns,
             "campaign_id": cv["campaign_id"], "campaign_version": cv["version"],
             "latency": latency,
+            "context": state.get("context") or None,  # what the agent was told (D72)
         })
         save_escalations(conn, call_id, state.get("escalations", []))
 

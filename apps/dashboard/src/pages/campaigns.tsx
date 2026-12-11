@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useApiMutation, useApiQuery } from '@/lib/api'
-import type { CampaignListItem } from '@/lib/types'
+import type { CampaignListItem, CompanyResponse } from '@/lib/types'
 
 export function Problems({ title, problems }: { title: string; problems: string[] }) {
   return (
@@ -21,8 +21,10 @@ export function Problems({ title, problems }: { title: string; problems: string[
 
 export function CampaignsPage() {
   const { data, error, isPending } = useApiQuery<CampaignListItem[]>('/api/campaigns')
+  // The company is set once (D72); only the very first campaign asks for its name.
+  const company = useApiQuery<CompanyResponse>('/api/company').data?.company
   const [name, setName] = useState('')
-  const [company, setCompany] = useState('')
+  const [companyName, setCompanyName] = useState('')
   const navigate = useNavigate()
   const create = useApiMutation<{ name: string; company: string }, { id: string }>('POST', () => '/api/campaigns', (b) => b)
 
@@ -31,7 +33,7 @@ export function CampaignsPage() {
 
   return (
     <>
-    <PageHeader title="Campaigns" sub="What your agent says, asks and escalates for each product line. Every save is a new version." />
+    <PageHeader title="Campaigns" sub="What your agent asks about and escalates. Every save is a new version." />
     <div className="grid gap-6 lg:grid-cols-12">
       <Panel className="lg:col-span-8" title="Campaigns"
         sub="Each campaign says what the agent should learn about and when it should escalate. Every customer belongs to one campaign.">
@@ -58,18 +60,23 @@ export function CampaignsPage() {
       <Panel className="lg:col-span-4" title="New campaign" sub="Starts with the default topics and triggers, which you then edit.">
         <form className="space-y-4" onSubmit={(e) => {
           e.preventDefault()
-          create.mutate({ name, company }, { onSuccess: (r) => navigate(`/campaigns/${r.id}?created=1`) })
+          create.mutate({ name, company: company?.name ?? companyName }, { onSuccess: (r) => navigate(`/campaigns/${r.id}?created=1`) })
         }}>
           {create.error && <Problems title="Couldn't create it" problems={create.error.problems.length ? create.error.problems : [create.error.message]} />}
           <div className="space-y-2">
             <Label htmlFor="name">Campaign name</Label>
             <Input id="name" maxLength={80} required value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Air purifier follow-up" />
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="company">Company name</Label>
-            <Input id="company" maxLength={40} required value={company} onChange={(e) => setCompany(e.target.value)} placeholder="e.g. Acme" />
-            <p className="text-xs text-muted-foreground">Spoken by the agent: "This is Kabir, Acme's AI assistant".</p>
-          </div>
+          {company ? (
+            <p className="text-xs text-muted-foreground">Calls for <strong>{company.name}</strong> with {company.agent.name}, and the facts of
+              each customer's product. <Link className="text-brand hover:underline" to="/company">Edit on the Company page</Link></p>
+          ) : (
+            <div className="space-y-2">
+              <Label htmlFor="company">Company name</Label>
+              <Input id="company" maxLength={40} required value={companyName} onChange={(e) => setCompanyName(e.target.value)} placeholder="e.g. Acme" />
+              <p className="text-xs text-muted-foreground">Spoken by the agent: "This is Kabir, Acme's AI assistant". Set once; it's then on the Company page.</p>
+            </div>
+          )}
           <Button type="submit" disabled={create.isPending}>Create campaign</Button>
         </form>
       </Panel>

@@ -235,7 +235,8 @@ class TextCall:
         self.state = CallState(customer=customer, campaign_id=cv["campaign_id"],
                                campaign_version=cv["version"], language=lang.start_language(customer, cv),
                                gender=agent["gender"], wrap_at=length["wrap_at"], end_at=length["end_at"],
-                               must_ask=[t["name"] for t in cmp.must_ask(cv)])
+                               must_ask=[t["name"] for t in cmp.must_ask(cv)],
+                               context=cmp.call_context(cv))
         first = opener(customer, cv)
         self.chat = BACKENDS[self.provider](build_system_prompt(customer, cv), first, self.model,
                                             tools_for(cv, self.state.language))

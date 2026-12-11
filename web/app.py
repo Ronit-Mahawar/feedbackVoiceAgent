@@ -305,6 +305,7 @@ class ProductIn(BaseModel):
 
 
 class AgentIn(BaseModel):
+    name: str = ""  # used for the company's default agent (D72); a campaign sends agent_name
     gender: str = ""
     voice: str = ""
     tone: str = ""
@@ -319,6 +320,7 @@ class VersionIn(BaseModel):
     triggers: list[TriggerIn] = []
     product: ProductIn | None = None  # left out: the current product info is kept (D67)
     agent: AgentIn | None = None  # left out: the current agent settings are kept (D68)
+    use_company_agent: bool | None = None  # true: the company's agent settings (D72)
 
 
 class CustomerMove(BaseModel):
@@ -333,11 +335,23 @@ class TalkIn(BaseModel):
     customer_id: str
 
 
+class CompanyIn(BaseModel):
+    name: str = ""
+    support_contact: str = ""
+    agent: AgentIn = AgentIn()
+
+
+class CatalogueProductIn(BaseModel):
+    name: str = ""
+    facts: ProductIn | None = None
+
+
 class CustomerIn(BaseModel):
     campaign_id: str
     name: str = ""
     phone: str = ""
-    product: str = ""
+    product: str = ""          # a name: matched to the catalogue, or added to it (D72)
+    product_id: str | None = None
     consented: bool = False
     language_hint: str = ""
 
@@ -346,6 +360,7 @@ class CustomerPatch(BaseModel):
     name: str | None = None
     phone: str | None = None
     product: str | None = None
+    product_id: str | None = None
     consented: bool | None = None
     language_hint: str | None = None
     campaign_id: str | None = None
@@ -642,8 +657,14 @@ def api_create_campaign(body: CampaignIn, owner: str = Depends(owner_of)):
             # Ids are global, so a short random suffix keeps one workspace's names from
             # colliding with (or revealing) another's.
             slug = cmp.slugify(cmp.clean(body.name)) or "campaign"
-            cid = db.create_campaign(conn, body.name, {**cmp.DEFAULT_CAMPAIGN, "company": body.company},
-                                     campaign_id=f"{slug}-{secrets.token_hex(2)}", owner=owner)
+            company = db.seed_company(conn, owner)
+            data = {**cmp.DEFAULT_CAMPAIGN, "company": body.company}
+            if company:  # D72: the company's name and agent, nothing to type again
+                data.update(company=company["name"], agent_name=company["agent"].get("name") or "Kabir",
+                            use_company_agent=True, company_agent=cmp.company_agent(company))
+            cid = db.create_campaign(conn, body.name, data, campaign_id=f"{slug}-{secrets.token_hex(2)}",
+                                     owner=owner)
+            db.seed_company(conn, owner)  # the first campaign also sets up the company
         except cmp.CampaignError as e:
             raise problems(e)
     return {"id": cid}
@@ -654,8 +675,9 @@ def api_campaign(campaign_id: str, owner: str = Depends(owner_of)):
     with connect() as conn:
         _own_campaign(conn, campaign_id, owner)
         ctx = _campaign_ctx(conn, campaign_id, owner)
+        company = db.seed_company(conn, owner)
     ctx.pop("ov")
-    return {**ctx, "limits": {**LIMITS, "severities": list(cmp.SEVERITIES)}}
+    return {**ctx, "company": company, "limits": {**LIMITS, "severities": list(cmp.SEVERITIES)}}
 
 
 @api.put("/campaigns/{campaign_id}")
@@ -663,8 +685,18 @@ def api_save_campaign(campaign_id: str, body: VersionIn, owner: str = Depends(ow
     with connect() as conn:
         _own_campaign(conn, campaign_id, owner)
         before = _campaign_ctx(conn, campaign_id, owner)["current"]["version"]
+        data = body.model_dump()
+        if data.get("use_company_agent") is None:
+            data.pop("use_company_agent")  # not sent: keep what the campaign has (D68, D72)
+        company = db.seed_company(conn, owner)
+        if company:  # D72: the name comes from the Company page; so may the agent
+            data["company"] = company["name"]
+            data["company_agent"] = cmp.company_agent(company)
+            if data.get("use_company_agent"):
+                data["agent"] = None
+                data["agent_name"] = company["agent"].get("name") or data.get("agent_name")
         try:
-            number = db.save_campaign_version(conn, campaign_id, body.model_dump())
+            number = db.save_campaign_version(conn, campaign_id, data)
         except cmp.CampaignError as e:
             raise problems(e)
     return {"version": number, "changed": number != before}
@@ -679,6 +711,67 @@ def api_move_customer(campaign_id: str, body: CustomerMove, owner: str = Depends
     return {"customer_id": body.customer_id, "campaign_id": campaign_id}
 
 
+# ---------- the company and its products (D72) ----------
+
+COMPANY_LIMITS = {"name": cmp.NAME_MAX, "support": cmp.SUPPORT_MAX, "product_name": cmp.PRODUCT_NAME_MAX,
+                  "text": cmp.TEXT_MAX, "product": cmp.PRODUCT_LIMITS, "agent": cmp.AGENT_OPTIONS}
+
+
+@api.get("/company")
+def api_company(owner: str = Depends(owner_of)):
+    """The company (made from the first campaign for workspaces from before D72) and its products."""
+    with connect() as conn:
+        company = db.seed_company(conn, owner)
+        return {"company": company, "products": db.list_products(conn, owner), "limits": COMPANY_LIMITS}
+
+
+@api.put("/company")
+def api_save_company(body: CompanyIn, owner: str = Depends(owner_of)):
+    try:
+        company = cmp.validate_company(body.model_dump())
+    except cmp.CampaignError as e:
+        raise problems(e)
+    with connect() as conn:
+        db.save_company(conn, owner, company)
+        return db.get_company(conn, owner)
+
+
+@api.post("/products", status_code=201)
+def api_add_product(body: CatalogueProductIn, owner: str = Depends(owner_of)):
+    try:
+        product = cmp.validate_catalogue_product(body.model_dump())
+    except cmp.CampaignError as e:
+        raise problems(e)
+    with connect() as conn:
+        if db.product_named(conn, owner, product["name"]):
+            raise HTTPException(400, {"code": "invalid", "problems": [f"There's already a product called {product['name']!r}."]})
+        return db.get_product(conn, db.create_product(conn, owner, product))
+
+
+@api.put("/products/{product_id}")
+def api_save_product(product_id: str, body: CatalogueProductIn, owner: str = Depends(owner_of)):
+    try:
+        product = cmp.validate_catalogue_product(body.model_dump())
+    except cmp.CampaignError as e:
+        raise problems(e)
+    with connect() as conn:
+        _own_product(conn, product_id, owner)
+        same = db.product_named(conn, owner, product["name"])
+        if same and same["id"] != product_id:
+            raise HTTPException(400, {"code": "invalid", "problems": [f"There's already a product called {product['name']!r}."]})
+        db.update_product(conn, product_id, product)
+        return db.get_product(conn, product_id)
+
+
+@api.delete("/products/{product_id}")
+def api_delete_product(product_id: str, owner: str = Depends(owner_of)):
+    """Customers who bought it keep their record; their calls just have no product facts."""
+    with connect() as conn:
+        _own_product(conn, product_id, owner)
+        db.delete_product(conn, product_id)
+    return {"deleted": product_id}
+
+
 # ---------- customers (D53) ----------
 
 @api.get("/customers")
@@ -686,17 +779,41 @@ def api_customers(owner: str = Depends(owner_of)):
     with connect() as conn:
         return {"customers": db.list_customers_of(conn, owner),
                 "campaigns": [{"id": c["id"], "name": c["name"]} for c in db.list_campaigns(conn, owner)],
+                "products": [{"id": p["id"], "name": p["name"]} for p in db.list_products(conn, owner)],
                 "limits": {"csv_rows": cust.CSV_MAX_ROWS, "languages": list(cust.LANGUAGES)}}
+
+
+def _own_product(conn, product_id: str, owner: str) -> dict:
+    p = db.get_product(conn, product_id)
+    if p is None or p["owner"] != owner:
+        raise HTTPException(404, "Product not found")
+    return p
+
+
+def _link_product(conn, owner: str, data: dict, product_id: str | None) -> dict:
+    """A customer's product from the catalogue (D72): by id, or by name (matched without case,
+    or added to the catalogue so a CSV never fails on a new product). An empty name unlinks."""
+    if product_id:
+        p = _own_product(conn, product_id, owner)
+        return {**data, "product_id": p["id"], "product": p["name"]}
+    if "product" in data:
+        name = data.get("product")
+        if not name:
+            return {**data, "product_id": None, "product": None}
+        p = db.product_named(conn, owner, name) or {"id": db.create_product(conn, owner, {"name": name}), "name": name}
+        return {**data, "product_id": p["id"], "product": p["name"]}
+    return data
 
 
 @api.post("/customers", status_code=201)
 def api_add_customer(body: CustomerIn, owner: str = Depends(owner_of)):
     try:
-        data = cust.validate_customer(body.model_dump(exclude={"campaign_id"}))
+        data = cust.validate_customer(body.model_dump(exclude={"campaign_id", "product_id"}))
     except cust.CustomerError as e:
         raise problems(e)
     with connect() as conn:
         _own_campaign(conn, body.campaign_id, owner)
+        data = _link_product(conn, owner, data, body.product_id)
         cid = db.add_customer(conn, {**data, "campaign_id": body.campaign_id})
         return db.get_customer(conn, cid)
 
@@ -709,7 +826,8 @@ def api_import_customers(body: CustomerImport, owner: str = Depends(owner_of)):
         raise HTTPException(400, {"code": "invalid", "problems": errors[:50]})
     with connect() as conn:
         _own_campaign(conn, body.campaign_id, owner)
-        ids = [db.add_customer(conn, {**r, "campaign_id": body.campaign_id}) for r in rows]
+        ids = [db.add_customer(conn, {**_link_product(conn, owner, r, None), "campaign_id": body.campaign_id})
+               for r in rows]
     return {"added": len(ids), "without_consent": sum(1 for r in rows if not r["consented"])}
 
 
@@ -717,12 +835,14 @@ def api_import_customers(body: CustomerImport, owner: str = Depends(owner_of)):
 def api_update_customer(customer_id: str, body: CustomerPatch, owner: str = Depends(owner_of)):
     changes = body.model_dump(exclude_unset=True)
     campaign = changes.pop("campaign_id", None)
+    product_id = changes.pop("product_id", None)
     try:
         data = cust.validate_customer(changes, partial=True)
     except cust.CustomerError as e:
         raise problems(e)
     with connect() as conn:
         _own_customer(conn, customer_id, owner)
+        data = _link_product(conn, owner, data, product_id)
         if campaign is not None:
             _own_campaign(conn, campaign, owner)
             data["campaign_id"] = campaign

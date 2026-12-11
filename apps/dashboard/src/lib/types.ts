@@ -133,8 +133,31 @@ export interface CampaignVersion {
   topics: Topic[]
   triggers: Trigger[]
   product: Product
-  agent: AgentSettings
+  /** null: the company's agent settings (D72) */
+  agent: AgentSettings | null
   calls?: number
+}
+
+/** The workspace's company (D72): set once, used by every campaign. */
+export interface Company {
+  name: string
+  support_contact: string | null
+  agent: AgentSettings & { name: string }
+}
+export interface CatalogueProduct { id: string; name: string; facts: Product; customers?: number }
+export interface CompanyResponse {
+  company: Company | null
+  products: CatalogueProduct[]
+  limits: {
+    name: number; support: number; product_name: number; text: number
+    product: { description: number; issues: number; faqs: number; never: number }
+    agent: AgentOptions
+  }
+}
+/** What the agent was told about the company and product on one call (D72). */
+export interface CallContext {
+  company: string | null; support_contact: string; agent_name: string | null; agent: AgentSettings
+  product_id: string | null; product_name: string | null; product: Product
 }
 
 export interface CallDetail extends CallRow {
@@ -145,6 +168,7 @@ export interface CallDetail extends CallRow {
   campaign_version: number | null
   cv: CampaignVersion | null
   latency: { n: number; median: number; p90: number; max: number } | null
+  context?: CallContext | null
   /** Must-ask topics this call's extracted feedback says nothing about (D69). */
   missed_must_ask?: string[]
   /** Saved on this machine (D63, D66); calls made on Pipecat Cloud have neither. */
@@ -177,13 +201,14 @@ export interface CampaignListItem {
 export interface Customer { id: string; name: string; product: string; campaign_id: string }
 
 export interface CustomerFull {
-  id: string; name: string; phone: string; product: string | null; consented: boolean
+  id: string; name: string; phone: string; product: string | null; product_id?: string | null; consented: boolean
   language_hint: string | null; campaign_id: string
 }
 
 export interface CustomersResponse {
   customers: CustomerFull[]
   campaigns: { id: string; name: string }[]
+  products: { id: string; name: string }[]
   limits: { csv_rows: number; languages: string[] }
 }
 
@@ -193,6 +218,7 @@ export interface CampaignDetail {
   current: CampaignVersion
   members: Customer[]
   others: Customer[]
+  company: Company | null
   limits: {
     topics: number; triggers: number; name: number; text: number; safety: string; severities: string[]
     product: { description: number; issues: number; faqs: number; never: number }

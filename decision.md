@@ -1509,3 +1509,27 @@ Tests: 279 passed, 5 skipped.
 **Checks:** `tests/test_speed_d71.py`, 10 tests. 375 passed, 5 skipped.
 
 **Not done yet:** a measured production build; moving the database to Mumbai (`ap-south-1`); Neon suspends an idle database after 5 minutes, so the first load after a quiet spell is slower.
+
+## D72. One company per account, with a product catalogue (decided by Ronit)
+
+**Problem:** every campaign asked for the company name and its own product facts, although a business is one company selling several products. A campaign about "post-purchase feedback" had to repeat the company and could describe only one product.
+
+**Decided by Ronit** (four questions, 2026-12-12): product facts come from **the product each customer bought** (one campaign covers all products); the agent's settings are a **company default that a campaign can override**; each call keeps a **snapshot** of what the agent was told; the Company page also holds a **support contact**.
+
+**Changes:**
+- **Storage:** `companies` (one per workspace: name, support contact, the agent's default name and settings) and `products` (per workspace: name, facts as in D67). `customers.product_id` links a customer to a product; `calls.context` keeps the snapshot. A campaign version's `agent` is now `NULL` when it uses the company's agent.
+- **A call** (`agent/call.py` `load_campaign`): the campaign version, filled in by `campaigns.effective_version` from the company (name, support contact, agent unless the campaign has its own) and the customer's product (its facts and catalogue name). A customer with no product gets no product facts. Before a workspace has a company, versions work exactly as before.
+- **The prompt** gains a "Support contact" section when one is set. The snapshot (`campaigns.call_context`) goes into the call's state, and ingestion stores it; extraction uses the company name the agent used.
+- **API:** `GET/PUT /api/company`, `POST/PUT/DELETE /api/products/{id}` (names unique per workspace, any case). A customer's product is matched to the catalogue by name, or added to it, so a CSV never fails on a new product. Saving a campaign takes the company's name; `use_company_agent` stores `agent: NULL`. A new campaign takes the company's name and agent.
+- **Existing workspaces** (`db.seed_company`, runs once on first use): the company comes from the oldest campaign's latest version, and the catalogue from the customers' product names (matched without case).
+- **Dashboard:** a **Company** page under Setup (company, support contact, the agent's defaults, products with their facts). The campaign editor loses the company name and the Product tab; its Agent tab says "Use the company's agent" or sets its own. The customer form picks a product from the catalogue or adds one. The call page shows "What the agent was told". The new-campaign form asks for a company name only before a company exists.
+
+**Your data (after a backup of campaigns, versions and customers):**
+- Company "Acme" with Kabir's current settings, from the Acme campaign.
+- Six products from the customers' product names; "lengenga" (a typo) merged into "lehenga". The PowerBlend 600 blender got the Acme campaign's facts and lehenga got the lehenga campaign's.
+- Acme campaign v4 and lehenga campaign v3: no product facts of their own, using the company's agent. Earlier versions and their calls are unchanged.
+- The lehenga campaign said "Mahawar" as its company; it now uses "Acme", as one account is one company. Its past calls keep their records.
+
+**Checks:** `tests/test_company_d72.py`, 15 tests. 390 passed, 5 skipped. Dashboard type-checks.
+
+**Not done yet:** editing a customer's product from the customers list (set when the customer is added or imported); more than one company per account.

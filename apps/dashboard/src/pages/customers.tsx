@@ -58,7 +58,7 @@ export function CustomersPage() {
       </Panel>
 
       <div className="space-y-6 lg:col-span-4">
-        <AddCustomer campaigns={campaigns} preferred={preferred} languages={data.limits.languages} />
+        <AddCustomer campaigns={campaigns} preferred={preferred} languages={data.limits.languages} products={data.products ?? []} />
         <ImportCsv campaigns={campaigns} preferred={preferred} maxRows={data.limits.csv_rows} />
       </div>
     </div>
@@ -104,7 +104,9 @@ function CampaignPicker({ id, campaigns, value, onChange }: {
 
 interface NewCustomer { campaign_id: string; name: string; phone: string; product: string; consented: boolean; language_hint: string }
 
-function AddCustomer({ campaigns, preferred, languages }: { campaigns: { id: string; name: string }[]; preferred: string; languages: string[] }) {
+function AddCustomer({ campaigns, preferred, languages, products }: {
+  campaigns: { id: string; name: string }[]; preferred: string; languages: string[]; products: { id: string; name: string }[]
+}) {
   const empty = { name: '', phone: '', product: '', consented: false, language_hint: '' }
   const [campaign, setCampaign] = useState(preferred)
   const [f, setF] = useState(empty)
@@ -131,8 +133,12 @@ function AddCustomer({ campaigns, preferred, languages }: { campaigns: { id: str
         </div>
         <div className="space-y-2">
           <Label htmlFor="c-product">Product they bought</Label>
-          <Input id="c-product" maxLength={80} placeholder="e.g. Acme blender" value={f.product}
-            onChange={(e) => setF({ ...f, product: e.target.value })} />
+          {/* A name from the catalogue, or a new one, which the API adds to it (D72). */}
+          <Input id="c-product" list="c-products" maxLength={80} placeholder={products[0] ? `e.g. ${products[0].name}` : 'e.g. Acme blender'}
+            value={f.product} onChange={(e) => setF({ ...f, product: e.target.value })} />
+          <datalist id="c-products">{products.map((p) => <option key={p.id} value={p.name} />)}</datalist>
+          <p className="text-xs text-muted-foreground">Pick one of your products, or type a new one: it's added to the{' '}
+            <Link className="text-brand hover:underline" to="/company">Company page</Link>, where you can describe it.</p>
         </div>
         <div className="space-y-2">
           <Label htmlFor="c-lang">Language</Label>
@@ -182,7 +188,7 @@ function ImportCsv({ campaigns, preferred, maxRows }: { campaigns: { id: string;
           <Input key={inputKey} id="csv-file" type="file" accept=".csv,text/csv" required
             onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
           <p className="text-xs text-muted-foreground">
-            Columns: name, phone (required); product, consented (yes/no), language (optional).{' '}
+            Columns: name, phone (required); product (matched to your products, or added), consented (yes/no), language (optional).{' '}
             <a className="text-brand underline" download="customers-example.csv"
               href={`data:text/csv;charset=utf-8,${encodeURIComponent(SAMPLE_CSV)}`}>Example file</a>
           </p>

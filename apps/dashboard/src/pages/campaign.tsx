@@ -5,6 +5,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { BarChart3, Mic } from 'lucide-react'
 import { label, localTime } from '@/lib/format'
 import { AccessProblem, Loading } from '@/components/layout'
+import { AgentFields, cap } from '@/components/setup-fields'
 import { Problems } from '@/pages/campaigns'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -14,32 +15,28 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { useApiMutation, useApiQuery } from '@/lib/api'
-import type { AgentSettings, CampaignDetail, Faq, Issue, Product, Topic, Trigger } from '@/lib/types'
+import type { AgentSettings, CampaignDetail, Topic, Trigger } from '@/lib/types'
 
+/** The company's name and products live on the Company page now (D72); a campaign sets its
+ *  goals and triggers, and either uses the company's agent or its own. */
 interface Draft {
-  company: string; agent_name: string; topics: Topic[]; triggers: Trigger[]; product: Product; agent: AgentSettings
+  agent_name: string; topics: Topic[]; triggers: Trigger[]; use_company_agent: boolean; agent: AgentSettings
 }
+
+const DEFAULT_AGENT: AgentSettings = { gender: 'male', voice: 'shubh', tone: 'warm', language: 'customer', length: 'standard' }
 
 /** Fixed slots like the Jinja form: empty rows are dropped by the API (campaigns.validate). */
 function toDraft(c: CampaignDetail): Draft {
   const pad = <T,>(xs: T[], n: number, blank: () => T) => [...xs, ...Array.from({ length: Math.max(0, n - xs.length) }, blank)]
-  const p = c.current.product ?? { description: '', issues: [], faqs: [], never: [] }
+  const { name: _n, ...companyAgent } = c.company?.agent ?? { name: '', ...DEFAULT_AGENT }
   return {
-    company: c.current.company,
     agent_name: c.current.agent_name,
     topics: pad(c.current.topics, c.limits.topics, () => ({ id: '', name: '', learn: '' })),
     triggers: pad(c.current.triggers, c.limits.triggers, () => ({ id: '', when: '', severity: 'normal' })),
-    product: {
-      description: p.description,
-      issues: pad(p.issues, c.limits.product.issues, () => ({ issue: '', reply: '' })),
-      faqs: pad(p.faqs, c.limits.product.faqs, () => ({ q: '', a: '' })),
-      never: pad(p.never, c.limits.product.never, () => ''),
-    },
-    agent: c.current.agent ?? { gender: 'male', voice: 'shubh', tone: 'warm', language: 'customer', length: 'standard' },
+    use_company_agent: !!c.company && !c.current.agent,
+    agent: c.current.agent ?? companyAgent,
   }
 }
-
-const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 
 export function CampaignPage() {
   const { id = '' } = useParams()
@@ -67,30 +64,16 @@ function CampaignEditor({ data, notice, setNotice }: {
     setDraft({ ...draft, topics: draft.topics.map((t, j) => (j === i ? { ...t, [k]: v } : t)) })
   const setMust = (i: number, must: boolean) =>
     setDraft({ ...draft, topics: draft.topics.map((t, j) => (j === i ? { ...t, must } : t)) })
-  const mustMax = limits.agent.must_max[draft.agent.length] ?? limits.topics
-  const musts = draft.topics.filter((t) => t.must && t.name.trim()).length
   const setTrigger = (i: number, k: keyof Trigger, v: string) =>
     setDraft({ ...draft, triggers: draft.triggers.map((t, j) => (j === i ? { ...t, [k]: v } : t)) })
-  const setProduct = (p: Partial<Product>) => setDraft({ ...draft, product: { ...draft.product, ...p } })
-  const setIssue = (i: number, k: keyof Issue, v: string) =>
-    setProduct({ issues: draft.product.issues.map((x, j) => (j === i ? { ...x, [k]: v } : x)) })
-  const setFaq = (i: number, k: keyof Faq, v: string) =>
-    setProduct({ faqs: draft.product.faqs.map((x, j) => (j === i ? { ...x, [k]: v } : x)) })
-  const setNever = (i: number, v: string) =>
-    setProduct({ never: draft.product.never.map((x, j) => (j === i ? v : x)) })
-  // A new gender starts on that gender's first (recommended) voice.
-  const setAgent = (a: Partial<AgentSettings>) => setDraft({
-    ...draft,
-    agent: { ...draft.agent, ...a, ...(a.gender && a.gender !== draft.agent.gender ? { voice: limits.agent.voices[a.gender][0] } : {}) },
-  })
+  const company = data.company
   const opts = limits.agent
-  const choice = (id: string, label: string, value: string, options: [string, string][], onChange: (v: string) => void) => (
-    <div className="space-y-1"><Label htmlFor={id} className="text-xs">{label}</Label>
-      <Select value={value} onValueChange={onChange}>
-        <SelectTrigger id={id} className="w-full"><SelectValue /></SelectTrigger>
-        <SelectContent>{options.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
-      </Select></div>
-  )
+  const { name: companyAgentName, ...companyAgent } = company?.agent ?? { name: '', ...DEFAULT_AGENT }
+  // What this campaign's calls actually use (D72)
+  const agent = draft.use_company_agent ? companyAgent : draft.agent
+  const agentName = draft.use_company_agent ? companyAgentName : draft.agent_name
+  const mustMax = limits.agent.must_max[agent.length] ?? limits.topics
+  const musts = draft.topics.filter((t) => t.must && t.name.trim()).length
 
   return (
     <>
@@ -115,7 +98,7 @@ function CampaignEditor({ data, notice, setNotice }: {
           sub="Saving creates a new version. Calls already made keep the version they used.">
           <form className="space-y-4" onSubmit={(e) => {
             e.preventDefault()
-            save.mutate(draft, {
+            save.mutate(draft.use_company_agent ? { ...draft, agent_name: companyAgentName } : draft, {
               onSuccess: (r) => setNotice(r.changed
                 ? `Saved as version ${r.version}. New calls use it; earlier calls keep the version they were asked with.`
                 : 'Nothing changed, so no new version was saved.'),
@@ -124,70 +107,36 @@ function CampaignEditor({ data, notice, setNotice }: {
             <Tabs defaultValue="agent">
               <TabsList className="flex-wrap">
                 <TabsTrigger value="agent">Agent</TabsTrigger>
-                <TabsTrigger value="product">Product</TabsTrigger>
                 <TabsTrigger value="goals">Goals</TabsTrigger>
                 <TabsTrigger value="escalation">Escalation</TabsTrigger>
               </TabsList>
               <TabsContent value="agent" className="space-y-4">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2"><Label htmlFor="company">Company name</Label>
-                <Input id="company" required maxLength={limits.name} value={draft.company}
-                  onChange={(e) => setDraft({ ...draft, company: e.target.value })} /></div>
-              <div className="space-y-2"><Label htmlFor="agent_name">Agent name</Label>
-                <Input id="agent_name" required maxLength={limits.name} value={draft.agent_name}
-                  onChange={(e) => setDraft({ ...draft, agent_name: e.target.value })} /></div>
+            <div className="rounded-lg border bg-muted/40 p-3 text-sm">
+              Calling for <strong>{company?.name ?? data.current.company}</strong>. Each customer is asked about the product they bought,
+              using its facts from the <Link className="text-brand hover:underline" to="/company">Company page</Link>.
             </div>
-
-            <p className="text-sm text-muted-foreground">How the agent sounds on the call. The gender also sets the Hindi it uses for itself ("samajh gaya" or "samajh gayi"), so pick an agent name to match. Voices are Sarvam's; another voice provider keeps its own voice.</p>
-            <div className="grid gap-3 sm:grid-cols-2">
-              {choice('ag', 'Voice', draft.agent.gender, opts.genders.map((g) => [g, `${cap(g)} voice`]), (v) => setAgent({ gender: v }))}
-              {choice('av', 'Which voice', draft.agent.voice,
-                opts.voices[draft.agent.gender].map((v, i) => [v, i === 0 ? `${cap(v)} (recommended)` : cap(v)]), (v) => setAgent({ voice: v }))}
-              {choice('at', 'Tone', draft.agent.tone, Object.entries(opts.tones), (v) => setAgent({ tone: v }))}
-              {choice('al', 'Starting language', draft.agent.language, Object.entries(opts.languages), (v) => setAgent({ language: v }))}
-              {choice('alen', 'Call length', draft.agent.length, Object.entries(opts.lengths), (v) => setAgent({ length: v }))}
-            </div>
-
-              </TabsContent>
-              <TabsContent value="product" className="space-y-4">
-            <p className="text-sm text-muted-foreground">Facts the agent answers customers' questions from. It won't add to them: a question that isn't covered here becomes a support ticket, and the call carries on. All optional; leave a row empty to remove it.</p>
-            <div className="space-y-1"><Label htmlFor="pdesc" className="text-xs">What it is and its main features</Label>
-              <Textarea id="pdesc" rows={3} maxLength={limits.product.description} value={draft.product.description}
-                placeholder="e.g. PowerBlend 600: a 600 W blender with 3 jars and a 2-year warranty, made for Indian kitchens."
-                onChange={(e) => setProduct({ description: e.target.value })} /></div>
-
-            <p className="pt-1 text-xs font-medium">Known issues, and what the agent should say (up to {limits.product.issues})</p>
-            {draft.product.issues.map((x, i) => (
-              <div key={`issue${i}`} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2">
-                <div className="space-y-1"><Label htmlFor={`pi${i}`} className="text-xs">Issue {i + 1}</Label>
-                  <Input id={`pi${i}`} maxLength={limits.text} value={x.issue} placeholder="e.g. The jar lid leaks when overfilled"
-                    onChange={(e) => setIssue(i, 'issue', e.target.value)} /></div>
-                <div className="space-y-1"><Label htmlFor={`pr${i}`} className="text-xs">What to say</Label>
-                  <Input id={`pr${i}`} maxLength={limits.text} value={x.reply} placeholder="e.g. Fill only to the MAX line; a new seal ships free if it still leaks"
-                    onChange={(e) => setIssue(i, 'reply', e.target.value)} /></div>
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" className="mt-0.5 size-4 accent-brand" checked={draft.use_company_agent} disabled={!company}
+                onChange={(e) => setDraft({ ...draft, use_company_agent: e.target.checked,
+                  ...(e.target.checked ? {} : { agent: companyAgent, agent_name: companyAgentName || draft.agent_name }) })} />
+              <span>Use the company's agent
+                <span className="block text-xs text-muted-foreground">Untick to give this campaign its own voice, tone, language or call length.</span></span>
+            </label>
+            {draft.use_company_agent ? (
+              <div className="rounded-lg border p-3 text-sm">
+                <strong>{agentName}</strong>: {cap(agent.gender)} voice ({cap(agent.voice)}) · {opts.tones[agent.tone] ?? agent.tone} ·{' '}
+                {opts.languages[agent.language] ?? agent.language} · {opts.lengths[agent.length] ?? agent.length}
+                <Link className="ml-2 text-brand hover:underline" to="/company">Change on the Company page</Link>
               </div>
-            ))}
-
-            <p className="pt-1 text-xs font-medium">Questions customers ask (up to {limits.product.faqs})</p>
-            {draft.product.faqs.map((x, i) => (
-              <div key={`faq${i}`} className="grid gap-3 rounded-lg border p-3 sm:grid-cols-2">
-                <div className="space-y-1"><Label htmlFor={`pq${i}`} className="text-xs">Question {i + 1}</Label>
-                  <Input id={`pq${i}`} maxLength={limits.text} value={x.q} placeholder="e.g. Do you make the blenders yourselves?"
-                    onChange={(e) => setFaq(i, 'q', e.target.value)} /></div>
-                <div className="space-y-1"><Label htmlFor={`pa${i}`} className="text-xs">Answer</Label>
-                  <Input id={`pa${i}`} maxLength={limits.text} value={x.a} placeholder="e.g. Designed by us, made by our partner factory in Pune"
-                    onChange={(e) => setFaq(i, 'a', e.target.value)} /></div>
-              </div>
-            ))}
-
-            <p className="pt-1 text-xs font-medium">Never promise or claim (up to {limits.product.never})</p>
-            <div className="grid gap-2 sm:grid-cols-2">
-              {draft.product.never.map((x, i) => (
-                <Input key={`never${i}`} aria-label={`Never promise ${i + 1}`} maxLength={limits.text} value={x}
-                  placeholder={i === 0 ? 'e.g. A refund or replacement: support decides' : ''}
-                  onChange={(e) => setNever(i, e.target.value)} />
-              ))}
-            </div>
+            ) : (
+              <>
+                <div className="space-y-2 sm:w-1/2"><Label htmlFor="agent_name">Agent name</Label>
+                  <Input id="agent_name" required maxLength={limits.name} value={draft.agent_name}
+                    onChange={(e) => setDraft({ ...draft, agent_name: e.target.value })} /></div>
+                <p className="text-sm text-muted-foreground">The gender also sets the Hindi the agent uses for itself ("samajh gaya" or "samajh gayi"), so pick a name to match.</p>
+                <AgentFields value={draft.agent} opts={opts} idPrefix="cp" onChange={(a) => setDraft({ ...draft, agent: a })} />
+              </>
+            )}
 
               </TabsContent>
               <TabsContent value="goals" className="space-y-4">

@@ -102,7 +102,15 @@ Written by {cv['company']}: what to learn about and when to escalate. They never
 {topic_blocks}
 
 ### Escalate when
-{triggers or "- (no extra triggers for this campaign)"}{product_section(cv.get("product"))}"""
+{triggers or "- (no extra triggers for this campaign)"}{product_section(cv.get("product"))}{support_section(cv.get("support_contact"))}"""
+
+
+def support_section(contact: str | None) -> str:
+    """How customers can reach the company (D72), from the Company page."""
+    if not contact:
+        return ""
+    return ("\n\n### Support contact\n"
+            f"If they ask how to reach the company, or want to follow up themselves: {contact}")
 
 
 def must_section(must: list[dict]) -> str:

@@ -178,9 +178,10 @@ def validate(data: dict) -> dict:
         problems.append(f"At most {MAX_TRIGGERS} escalation triggers.")
 
     product = validate_product(data.get("product"), problems)
-    agent = validate_agent(data.get("agent"), problems)
+    # D72: a campaign can use the company's agent settings (stored as None) or its own.
+    agent = None if data.get("use_company_agent") else validate_agent(data.get("agent"), problems)
     musts = sum(1 for t in topics if t.get("must"))
-    room = LENGTHS[agent["length"]]["wrap_at"]
+    room = LENGTHS[(agent or data.get("company_agent") or DEFAULT_AGENT)["length"]]["wrap_at"]
     if musts > room:
         problems.append(f"A {agent['length']} call wraps up after about {room} answers, so at most {room} "
                         f"topics can be must-ask.")
@@ -285,10 +286,100 @@ def content_of(version: dict) -> dict:
     """The fields that define a version, for "did anything change?" checks."""
     out = {k: version[k] for k in ("company", "agent_name", "topics", "triggers")}
     out["product"] = version.get("product") or empty_product()
-    out["agent"] = agent_of(version)
+    # None = the company's agent settings (D72); a dict = this campaign's own
+    out["agent"] = agent_of(version) if version.get("agent") else None
     return out
 
 
 def default_version() -> dict:
     """The default campaign as a version dict, for code paths with no database (tests)."""
     return {"campaign_id": DEFAULT_CAMPAIGN_ID, "version": 1, **validate(DEFAULT_CAMPAIGN)}
+
+
+# ---------- the company and its products (D72) ----------
+# One company per workspace: its name, a support contact the agent may give out, the agent's
+# default settings, and a catalogue of products with their facts (the D67 fields). A campaign
+# says what to learn and escalate; each call uses the company's details and the facts of the
+# product that customer bought.
+
+SUPPORT_MAX = 120          # "+91 80 4000 1111 or help@acme.in, 10am-7pm"
+PRODUCT_NAME_MAX = 80
+
+
+def validate_company(data: dict) -> dict:
+    """{name, support_contact, agent: {name, gender, voice, tone, language, length}}, cleaned."""
+    problems: list[str] = []
+    name = clean(data.get("name"))
+    if not name:
+        problems.append("Company name is required.")
+    elif len(name) > NAME_MAX:
+        problems.append(f"Company name must be {NAME_MAX} characters or fewer.")
+    support = clean(data.get("support_contact"))
+    if len(support) > SUPPORT_MAX:
+        problems.append(f"Support contact must be {SUPPORT_MAX} characters or fewer.")
+    raw_agent = data.get("agent") or {}
+    agent_name = clean(raw_agent.get("name"))
+    if not agent_name:
+        problems.append("The agent's name is required.")
+    elif len(agent_name) > NAME_MAX:
+        problems.append(f"The agent's name must be {NAME_MAX} characters or fewer.")
+    agent = validate_agent({k: v for k, v in raw_agent.items() if k != "name"}, problems)
+    if problems:
+        raise CampaignError(problems)
+    return {"name": name, "support_contact": support, "agent": {"name": agent_name, **agent}}
+
+
+def validate_catalogue_product(data: dict) -> dict:
+    """A product in the company's catalogue: {name, facts} (facts as in D67)."""
+    problems: list[str] = []
+    name = clean(data.get("name"))
+    if not name:
+        problems.append("Product name is required.")
+    elif len(name) > PRODUCT_NAME_MAX:
+        problems.append(f"Product name must be {PRODUCT_NAME_MAX} characters or fewer.")
+    facts = validate_product(data.get("facts"), problems)
+    if problems:
+        raise CampaignError(problems)
+    return {"name": name, "facts": facts}
+
+
+def company_agent(company: dict | None) -> dict | None:
+    """The company's default agent settings without the name, or None without a company."""
+    if not company:
+        return None
+    return {k: v for k, v in {**DEFAULT_AGENT, **(company.get("agent") or {})}.items() if k in DEFAULT_AGENT}
+
+
+def effective_version(version: dict, company: dict | None = None, product: dict | None = None) -> dict:
+    """What one call runs with (D72): the campaign version, filled in from the company (name,
+    support contact, agent settings unless the campaign has its own) and from the customer's
+    product in the catalogue. Without a company or product, the version's own fields stay, as
+    before D72."""
+    v = dict(version)
+    if company:
+        v["company"] = company["name"]
+        v["support_contact"] = company.get("support_contact") or ""
+        if not version.get("agent"):
+            v["agent"] = company_agent(company)
+            v["agent_name"] = (company.get("agent") or {}).get("name") or version.get("agent_name")
+    v["agent"] = agent_of(v)
+    if product is not None:
+        v["product"] = {**empty_product(), **(product.get("facts") or {})}
+        v["product_name"] = product["name"]
+        v["product_id"] = product.get("id")
+    elif company:
+        v["product"] = empty_product()  # product facts live in the catalogue now, not the campaign
+    return v
+
+
+def call_context(v: dict) -> dict:
+    """The snapshot a call keeps of what the agent was told about the company and product (D72)."""
+    return {
+        "company": v.get("company"),
+        "support_contact": v.get("support_contact") or "",
+        "agent_name": v.get("agent_name"),
+        "agent": agent_of(v),
+        "product_id": v.get("product_id"),
+        "product_name": v.get("product_name"),
+        "product": v.get("product") or empty_product(),
+    }

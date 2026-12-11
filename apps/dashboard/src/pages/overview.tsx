@@ -29,9 +29,9 @@ function Kpi({ label, value, note }: { label: string; value: React.ReactNode; no
 function GetStarted({ setup }: { setup: Me['setup'] }) {
   const steps = [
     { to: '/campaigns', done: setup.campaigns > 0, label: 'Create a campaign',
-      note: 'Your company, the agent (voice, tone, language), and the goals it should cover.' },
-    { to: '/campaigns', done: setup.product_info, label: 'Describe your product',
-      note: "On the campaign's Product tab, so the agent can answer customers' questions." },
+      note: 'What the agent should learn from customers, and when to escalate.' },
+    { to: '/company', done: setup.product_info, label: 'Describe your products',
+      note: "On the Company page, so the agent can answer customers' questions about what they bought." },
     { to: '/customers', done: setup.customers > 0, label: 'Add customers who agreed to be called',
       note: 'One at a time or from a CSV. Only customers who consented can be called.' },
     { to: '/talk', done: setup.calls > 0, label: 'Make a test call',
