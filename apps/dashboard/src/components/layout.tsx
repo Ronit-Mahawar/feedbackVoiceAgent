@@ -3,6 +3,7 @@ import { NavLink, Outlet } from 'react-router'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Building2, LayoutDashboard, Megaphone, Mic, PhoneCall, TriangleAlert, Users, type LucideIcon } from 'lucide-react'
+import { ThemeSwitch } from '@/components/theme-switch'
 import { ApiError, useApiQuery } from '@/lib/api'
 import type { Me } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -13,12 +14,33 @@ export function Logo() {
       <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
         {[0, 1, 2, 3].flatMap((r) => [0, 1, 2, 3].map((c) => (
           <rect key={`${r}${c}`} x={2 + c * 4.5} y={2 + r * 4.5} width="3" height="3" rx="0.6"
-            fill={r === 1 && c === 2 ? '#e8823a' : 'currentColor'} opacity={r === 3 && c > 1 ? 0 : 1} />
+            fill={r === 1 && c === 2 ? 'var(--brand)' : 'currentColor'} opacity={r === 3 && c > 1 ? 0 : 1} />
         )))}
       </svg>
       charcha
     </span>
   )
+}
+
+// The account menu takes its colours from the page, so it follows light and dark too (D73).
+const accountMenuLook = {
+  variables: {
+    colorBackground: 'var(--popover)',
+    colorForeground: 'var(--popover-foreground)',
+    colorMutedForeground: 'var(--muted-foreground)',
+    colorMuted: 'var(--muted)',
+    colorNeutral: 'var(--foreground)',
+    colorBorder: 'var(--border)',
+    colorInput: 'var(--background)',
+    colorInputForeground: 'var(--foreground)',
+    colorPrimary: 'var(--brand)',
+    colorRing: 'var(--ring)',
+    colorDanger: 'var(--neg)',
+  },
+}
+
+function AccountButton() {
+  return <UserButton appearance={accountMenuLook} userProfileProps={{ appearance: accountMenuLook }} />
 }
 
 type NavItem = { to: string; label: string; icon: LucideIcon; end?: boolean }
@@ -72,16 +94,22 @@ export function Layout() {
       <aside className="sticky top-0 hidden h-svh w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar md:flex">
         <div className="flex h-16 items-center px-5"><Logo /></div>
         <nav className="flex-1 overflow-y-auto px-2" aria-label="Main"><NavItems /></nav>
-        <div className="flex items-center gap-2.5 border-t border-sidebar-border p-3 text-xs text-muted-foreground">
-          <UserButton />
-          <span className="min-w-0 truncate" title={me.data?.email}>{me.data?.email}</span>
+        <div className="space-y-3 border-t border-sidebar-border p-3 text-xs text-muted-foreground">
+          <div className="flex items-center justify-between pl-1">
+            <span>Theme</span>
+            <ThemeSwitch />
+          </div>
+          <div className="flex items-center gap-2.5">
+            <AccountButton />
+            <span className="min-w-0 truncate" title={me.data?.email}>{me.data?.email}</span>
+          </div>
         </div>
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="sticky top-0 z-10 flex h-14 items-center gap-3 border-b bg-background/90 px-4 backdrop-blur md:hidden">
           <Logo />
-          <div className="ml-auto"><UserButton /></div>
+          <div className="ml-auto flex items-center gap-3"><ThemeSwitch /><AccountButton /></div>
         </header>
         <nav className="flex gap-1 overflow-x-auto border-b px-2 py-1.5 md:hidden" aria-label="Main"><NavItems compact /></nav>
 

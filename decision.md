@@ -1533,3 +1533,20 @@ Tests: 279 passed, 5 skipped.
 **Checks:** `tests/test_company_d72.py`, 15 tests. 390 passed, 5 skipped. Dashboard type-checks.
 
 **Not done yet:** editing a customer's product from the customers list (set when the customer is added or imported); more than one company per account.
+
+## D73. Dark mode for the dashboard (decided by Ronit: "Yes, add it")
+
+**Problem:** the dashboard was light only. The stylesheet had the template's grey dark colours and `next-themes` was installed, but nothing switched them on.
+
+**Decided by Ronit:** a Light / Dark / Match-my-computer switch next to the account button, with warm dark colours like the sign-in page (proposed by Claude, accepted with "Yes, add it").
+
+**Changes:**
+- `main.tsx`: `next-themes` sets the `dark` class on `<html>` before the page draws. The default is the computer's setting; a choice is kept in this browser (`localStorage` key `charcha-theme`).
+- `components/theme-switch.tsx`: three icon buttons (sun, moon, monitor). They sit above the account row in the sidebar, and beside the account button in the narrow-screen header.
+- `index.css` `.dark`: warm browns (`#1c1a19` background, `#f2efe9` text, `#242220` cards). Sentiment colours are a little lighter so they read on dark cards. Neutral is dark (`#5a5650`) so the light text on the sentiment bar stays legible.
+- The Clerk account menu takes the page's colours, so it follows the theme too. The logo's orange square uses `--brand`.
+- The sign-in page stays dark brown in both themes, as before.
+
+**Checks:** the dashboard type-checks. Checked in Chrome: in dark, Overview, Calls, a call, Escalations, Company, a campaign, Customers, Test call and the account menu; in light, Overview and a call. The choice survives a reload. No console errors.
+
+**Not done yet:** the narrow-screen header has not been checked by eye.
