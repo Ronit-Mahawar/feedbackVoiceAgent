@@ -1,0 +1,9 @@
+# HTTPS for the voice server (decision.md D75). Caddy gets and renews a free certificate for
+# VOICE_HOST once its DNS A record points at this VM. Plivo's callbacks and the audio stream
+# (wss) go to the voice container; WebSockets are proxied as they are.
+{$VOICE_HOST} {
+	request_body {
+		max_size 64KB
+	}
+	reverse_proxy voice:7861
+}

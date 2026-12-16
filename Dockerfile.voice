@@ -1,0 +1,34 @@
+# Voice server image for the Mumbai VM (decision.md D75): agent/phone.py, behind Caddy.
+# Plivo calls from the dashboard (D74) and browser test calls through Daily (D75).
+# deploy/voice.sh builds it with Cloud Build; deploy/voice/startup.sh runs it on the VM.
+# Runtime env (/etc/charcha/voice.env on the VM): the speech and LLM keys, DATABASE_URL,
+# PHONE_SECRETS_KEY, PHONE_PUBLIC_HOST, DAILY_API_KEY.
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:0.9.7 /uv /bin/uv
+WORKDIR /srv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PATH="/srv/.venv/bin:$PATH" PYTHONUNBUFFERED=1
+
+# Dependencies first, from the lock file, so code changes don't reinstall them.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=uv.lock,target=uv.lock \
+    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    uv sync --locked --no-install-project --no-dev
+
+# Only what the voice server runs. No .env (the VM writes the settings from Secret Manager),
+# no local databases, no call recordings.
+COPY ./agent agent
+COPY ./extraction extraction
+COPY ./db db
+COPY ./campaigns.py ./llm_provider.py ./
+COPY ./telephony telephony
+COPY ./data/customers.json data/customers.json
+
+# calls/ holds each call's files (and its audio, D63); the VM keeps it on a volume.
+RUN useradd --create-home charcha && mkdir calls && chown charcha calls
+USER charcha
+# 0.0.0.0 inside the container only: compose publishes Caddy's ports, never this one.
+ENV PHONE_BIND=0.0.0.0 PHONE_PORT=7861
+EXPOSE 7861
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7861/healthz', timeout=4)"
+CMD ["python", "agent/phone.py"]

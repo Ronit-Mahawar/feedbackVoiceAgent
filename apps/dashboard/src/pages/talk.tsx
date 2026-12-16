@@ -1,5 +1,6 @@
-// Talk to the agent from the browser (decision.md D51, D53). Signed-in users only, and only
-// their own consented customers. Two ways, chosen by the API:
+// Talk to the agent from the browser (decision.md D51, D53, D75). Signed-in users only, and only
+// their own consented customers. Three ways, chosen by the API:
+// - server: the voice server (agent/phone.py) creates a Daily room with the agent in it (D75).
 // - cloud: the API asks Pipecat Cloud for a Daily room with the bot in it; the browser joins it.
 // - local: the browser starts a WebRTC call on the bot running on this computer (agent/bot.py),
 //   telling it which customer to play.
@@ -23,10 +24,11 @@ import { cn } from '@/lib/utils'
 
 interface TalkInfo {
   configured: boolean
-  mode: 'cloud' | 'local' | 'off'
+  mode: 'server' | 'cloud' | 'local' | 'off'
   customers: { id: string; name: string; product: string | null; campaign_id: string | null }[]
 }
 type Room =
+  | { mode: 'server'; url: string; token: string }
   | { mode: 'cloud'; url: string; token: string; session_id: string | null }
   | { mode: 'local'; start_url: string; customer_id: string }
 
@@ -111,7 +113,7 @@ function Talk({ info }: { info: TalkInfo }) {
           <Alert>
             <AlertTitle>Browser calls are off</AlertTitle>
             <AlertDescription>
-              <p>They need the bot on Pipecat Cloud and <code>PIPECAT_PUBLIC_KEY</code> set on the API (guide.md, Phase 6).</p>
+              <p>They need the voice server: <code>PHONE_SECRETS_KEY</code> and <code>PHONE_PUBLIC_HOST</code> set on the API, and <code>DAILY_API_KEY</code> on the voice server (D75).</p>
             </AlertDescription>
           </Alert>
         ) : !customers.length ? (

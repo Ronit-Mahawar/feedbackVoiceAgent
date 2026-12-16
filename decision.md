@@ -1604,3 +1604,74 @@ Tests: 279 passed, 5 skipped.
 - **A real call.** It needs a Plivo India account with KYC, a number on a sub-account, `PHONE_SECRETS_KEY`, and ngrok with `PHONE_PUBLIC_HOST`. That call will confirm two things the docs leave open: that Plivo signs callbacks for sub-account calls with the sub-account's token, and the exact hang-up fields.
 - Checked in Chrome: the Phone number card (the server-setup message, the setup steps, the form) and the Customers page without a number (a link to connect one, no Call column). The console is clean. Not seen: the Call column with a connected number, which needs a real Plivo login.
 - Phase 2: the voice server on a Mumbai server with HTTPS, and browser test calls without Pipecat Cloud.
+
+## D75. The voice server on a Mumbai VM, browser test calls through Daily, the database in Mumbai (decided by Ronit)
+
+**Problem:** phase 2 of D74, deploying it. Plivo needs an HTTPS address for its callbacks and the call audio, Indian calls' voice traffic should stay on servers in India, and the deployed dashboard's Test call page had nothing to call (D51 assumed Pipecat Cloud, never set up).
+
+**Decided by Ronit** (four questions, 2026-12-16):
+
+| Question | Options | Chosen |
+|---|---|---|
+| Which cloud runs the Mumbai server | Google Cloud (Compute Engine) · AWS Lightsail · any VPS | **Google Cloud**, same project and bill as the API and dashboard |
+| How Test call works once deployed | Daily rooms from the server · Pipecat Cloud (D51) · direct WebRTC · phone calls only | **Daily rooms from the server** |
+| The voice server's HTTPS address | A subdomain of a domain you own · a free sslip.io name | **A domain you own** |
+| The database (Neon, in Singapore) | Move it to Mumbai · keep Singapore | **Move it to Mumbai** |
+
+**How it's built:**
+- **Voice server image (`Dockerfile.voice`):** `agent/phone.py` with the main dependencies (no dev group), only the modules it imports, running as a non-root user. It listens on `PHONE_BIND` (127.0.0.1 by default; 0.0.0.0 in the image, where only Caddy can reach it). No `.env`, no databases, no recordings in the image.
+- **On the VM (`deploy/voice/`):**
+  - `compose.yaml`: the voice container, and Caddy, which alone publishes ports 80 and 443. Call files (and audio, D63) are kept on a volume; logs are capped.
+  - `Caddyfile`: Caddy gets and renews the certificate for `VOICE_HOST` and proxies HTTPS and the audio WebSockets to the voice container. Request bodies are capped at 64 KB.
+  - `startup.sh`, run at every boot and every deploy: installs Docker once; writes the settings root-only from Secret Manager, through the VM's own service account (no keys or gcloud on the VM); writes the compose files from the VM's metadata; pulls the image and restarts.
+- **`deploy/voice.sh`, run from the Mac (safe to re-run):** enables the APIs; stores the settings in Secret Manager; creates a service account that can read only those secrets and pull the image; builds the image with Cloud Build; creates a fixed IP and a firewall rule for 80/443 only; creates the VM (Ubuntu 24.04) or updates it in place; waits for `https://VOICE_HOST/healthz`, or prints the DNS record to add.
+- **Secrets:** three in Secret Manager. `feedback-voice-env` holds the agent's keys, from `.env.voice` (`deploy/voice.env.example` lists them). `feedback-database-url` and `feedback-phone-key` are shared with the API. A different `PHONE_SECRETS_KEY` from the stored one is refused, since it would disconnect every business's Plivo number. `deploy/cloudrun.sh` now also gives the API `PHONE_SECRETS_KEY` and, with `VOICE_HOST`, `PHONE_PUBLIC_HOST`.
+- **Browser test calls through Daily:**
+  - The dashboard API (`web/talk.py`, new mode `server`) signs a one-time request naming the customer and workspace (60 s, `PHONE_SECRETS_KEY`) and posts it to the voice server's `/talk/start/<link>`.
+  - The voice server checks the customer's consent and workspace again, creates a private Daily room (`telephony/daily.py`) with two tokens, one for the browser and one for the agent, starts the agent in it (`channel=daily`), and answers with the room and the browser's token. `DAILY_API_KEY` lives only on the voice server.
+  - The room and tokens end after 12 minutes. If the browser hasn't joined after 90 s, the agent leaves.
+  - Locally nothing changes: `python -m web` still uses the bot on this Mac (`LOCAL_BOT_URL` comes first), and Pipecat Cloud (D51) still works if its key is set.
+- **At most `MAX_CALLS` calls at once** (default 3, phone and browser together). Above it, a new browser call is refused with "already on N calls". Plivo calls aren't refused: the customer has already answered.
+- **Moving the database (`db/move_postgres.py`):**
+  - It backs up the old database with `pg_dump` to `data/backups/`, readable only by you, with a new file every time. Git, Docker and Cloud Build ignore that folder.
+  - It restores into the new database in one transaction and checks every table's row count.
+  - It refuses a new database that already has rows, unless `--replace` is given. The app adds its demo customers the first time it connects to a database.
+  - The old database is only read. The URLs reach `pg_dump` through environment variables, never the command line, and Neon's pooled host is swapped for the direct one.
+
+**Defaults chosen by Claude:**
+- VM `e2-standard-2` (2 vCPUs, 8 GB, about twice the price of `e2-medium`, which suits 1-2 calls), 30 GB disk, Ubuntu 24.04, zone `asia-south1-a`.
+- `MAX_CALLS=3`; Caddy 2.10; Cloud Build on an 8-CPU builder.
+- No Daily region is forced: Daily picks the nearest.
+
+**Checks:**
+- `tests/test_voice_deploy_d75.py`, 24 tests (Daily and the pipeline faked):
+  - Daily rooms are private and close themselves; Daily's refusals are in plain words;
+  - the API signs a one-time request for the customer and workspace, and the voice server's refusals reach the page;
+  - the voice server refuses bad or reused links, another workspace's customer, a customer without consent, a missing `DAILY_API_KEY` and a full server, before creating any room;
+  - the agent joins as the room's owner, counts as one call, and leaves if nobody joins;
+  - the image copies only what it runs; only Caddy publishes ports; `.env.*` and `data/backups/` are kept out of git, images and uploads; the deploy scripts parse; the VM's settings file keeps values as they are;
+  - the database move copies every row, refuses a database with rows, and keeps the backup private. That test ran against a throwaway Postgres 18.
+- 439 tests pass, 6 skipped.
+- **The image was built and run on this Mac**, behind Caddy with a local certificate and made-up keys:
+  - the speech stack, Daily, Silero and Smart Turn load;
+  - `/healthz` answered through HTTPS; a bad call link got 403; `/docs` was 404; plain HTTP redirected to HTTPS;
+  - a WebSocket to `/ws/` reached the voice server through Caddy, and the made-up token was refused;
+  - Docker marked the container healthy; only Caddy's ports were published.
+- Ubuntu 24.04 offers `docker.io` 29.1 and `docker-compose-v2` 2.40, which `startup.sh` installs.
+- The dashboard type-checks.
+
+**Found, not caused by this:** `tests/test_postgres_d45.py::test_every_dashboard_query_matches_sqlite` fails on Postgres, and already did at v1.6. On a fresh Postgres, the demo calls, customers and tickets get no campaign, while SQLite fills it in. It doesn't touch the move, which copies rows as they are.
+
+**Not done yet (needs your accounts):**
+1. A domain and its DNS: `voice.<your domain>` pointing at the VM's IP, which the first run of `deploy/voice.sh` prints.
+2. A Daily account and its API key, in `.env.voice`.
+3. The new Neon project in AWS Mumbai (`ap-south-1`); its URL in `.env` as `NEW_DATABASE_URL`. Then `uv run python -m db.move_postgres --dry-run`, then without `--dry-run`, then `DATABASE_URL` switched.
+4. `deploy/voice.sh`, then `deploy/cloudrun.sh` with `VOICE_HOST`, then `deploy/firebase.sh`. None has been run: they create billed resources in your Google Cloud project.
+5. A real Plivo call and a real browser test call on the deployed setup (D74's open questions too).
+
+**Tradeoffs / to validate:**
+- A deploy restarts the voice container: a call in progress at that moment is cut off. Deploy when no calls are running.
+- Call audio (D63) is kept on the VM's disk, which nothing cleans up yet. Set `RECORD_AUDIO=0` in `.env.voice` to stop saving it.
+- `MAX_CALLS=3` on `e2-standard-2` is a guess; check CPU during real calls.
+- The Pipecat Cloud path (D45, D51: `Dockerfile`, `pcc-deploy.toml`, `PIPECAT_PUBLIC_KEY`) is still in the code but no longer the plan. It can be removed later.
+- The voice server's database queries still run on its event loop, as before. With the database in Mumbai they're short, but many at once could delay other calls' audio a little.

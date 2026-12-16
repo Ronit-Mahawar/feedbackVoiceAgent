@@ -1004,7 +1004,7 @@ def api_talk_start(body: TalkIn, owner: str = Depends(owner_of)):
     if not customer.get("consented"):
         raise HTTPException(400, {"code": "not_consented",
                                   "message": f"{customer['name']} hasn't agreed to be called."})
-    return talk.start_session(customer["id"])
+    return talk.start_session(customer["id"], owner=owner)
 
 
 # Last, so every /api route above is registered (include_router copies the routes it has now).

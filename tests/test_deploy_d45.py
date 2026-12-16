@@ -70,7 +70,7 @@ def test_cloud_upload_and_deploy_keep_secrets_out():
     assert 'SECRETS="DATABASE_URL=${SECRET}:latest"' in script    # from Secret Manager
     assert 'PIPECAT_PUBLIC_KEY=${PIPECAT_SECRET}:latest' in script  # D51, also a secret
     assert '--set-secrets "$SECRETS"' in script
-    assert script.count("--data-file=-") == 2                       # values via stdin, not argv
+    assert script.count("--data-file=-") == 3                       # values via stdin, not argv (D75: + the phone key)
     env_block = script.split('<<YAML\n', 1)[1].split("\nYAML", 1)[0]
     assert "CLERK_JWKS_URL" in env_block                            # plain env vars...
     assert "DATABASE_URL" not in env_block and "PIPECAT_PUBLIC_KEY" not in env_block  # ...not secrets

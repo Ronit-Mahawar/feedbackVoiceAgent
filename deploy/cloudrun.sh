@@ -11,6 +11,11 @@
 #   PIPECAT_PUBLIC_KEY  turns on the dashboard's Talk page (D51); kept in Secret Manager.
 #                       Once stored it stays on for later runs without it.
 #   PIPECAT_AGENT       agent name from pcc-deploy.toml (default feedback-agent)
+#   VOICE_HOST          the voice server's address (deploy/voice.sh, D75), e.g. voice.example.com.
+#                       Turns on Plivo calls (D74) and Test call through the voice server.
+#                       Give it on every run: each deploy replaces all the API's settings.
+#   PHONE_SECRETS_KEY   the key shared with the voice server (D74). Stored once as
+#                       feedback-phone-key; later runs may leave it out. A different key is refused.
 #
 # Safe to re-run: every step creates what's missing and updates what exists.
 set -euo pipefail
@@ -63,6 +68,24 @@ if gc secrets describe "$PIPECAT_SECRET" >/dev/null 2>&1; then
   SECRETS="${SECRETS},PIPECAT_PUBLIC_KEY=${PIPECAT_SECRET}:latest"
 fi
 
+PHONE_SECRET="feedback-phone-key"
+if [ -n "${PHONE_SECRETS_KEY:-}" ]; then
+  if ! gc secrets describe "$PHONE_SECRET" >/dev/null 2>&1; then
+    echo "==> PHONE_SECRETS_KEY in Secret Manager"
+    gc secrets create "$PHONE_SECRET" --replication-policy automatic
+    printf '%s' "$PHONE_SECRETS_KEY" | gc secrets versions add "$PHONE_SECRET" --data-file=- >/dev/null
+  elif [ "$(gc secrets versions access latest --secret "$PHONE_SECRET")" != "$PHONE_SECRETS_KEY" ]; then
+    echo "PHONE_SECRETS_KEY differs from the one stored. Changing it would disconnect every Plivo number;" >&2
+    echo "leave PHONE_SECRETS_KEY unset to keep the stored key." >&2
+    exit 1
+  fi
+fi
+if gc secrets describe "$PHONE_SECRET" >/dev/null 2>&1; then
+  gc secrets add-iam-policy-binding "$PHONE_SECRET" \
+    --member "serviceAccount:${RUNTIME_SA}" --role roles/secretmanager.secretAccessor >/dev/null
+  SECRETS="${SECRETS},PHONE_SECRETS_KEY=${PHONE_SECRET}:latest"
+fi
+
 echo "==> Build ${IMAGE}"
 gc builds submit --config deploy/cloudbuild.api.yaml --substitutions "_IMAGE=${IMAGE}" .
 
@@ -76,6 +99,9 @@ ALLOWED_EMAILS: "${ALLOWED_EMAILS}"
 DASHBOARD_ORIGINS: "${DASHBOARD_ORIGINS}"
 PIPECAT_AGENT: "${PIPECAT_AGENT:-feedback-agent}"
 YAML
+if [ -n "${VOICE_HOST:-}" ]; then
+  printf 'PHONE_PUBLIC_HOST: "%s"\n' "${VOICE_HOST}" >>"$ENV_FILE"
+fi
 # --allow-unauthenticated: the browser must reach it; every /api route checks the Clerk
 # login itself and anything else is a 404 (web/public.py).
 gc run deploy "$SERVICE" \
