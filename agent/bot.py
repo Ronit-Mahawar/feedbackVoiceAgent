@@ -91,8 +91,8 @@ def _daily_params():
 
 
 def _phone_params():
-    # Phone calls through agent/phone.py (D52). create_transport adds the provider's serializer
-    # (Twilio or Telnyx: 8 kHz mu-law <-> the pipeline's rate) and hangs up on EndFrame.
+    # Phone calls through agent/phone.py (D52, D74). The provider's serializer (Twilio, Telnyx or
+    # Plivo: 8 kHz mu-law <-> the pipeline's rate) is added per call and hangs up on EndFrame.
     from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
     return FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True,
                                   audio_in_filter=RNNoiseFilter())
@@ -105,6 +105,7 @@ transport_params = {
     "daily": _daily_params,
     "twilio": _phone_params,
     "telnyx": _phone_params,
+    "plivo": _phone_params,  # D74: agent/phone.py adds the serializer with the business's own login
 }
 
 

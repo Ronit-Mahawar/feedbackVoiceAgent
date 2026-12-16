@@ -12,6 +12,7 @@ dependencies = [
     "python-multipart>=0.0.34",
     "pyjwt[crypto]>=2.10",
     "psycopg[binary]>=3.2",
+    "cryptography>=45",  # the Plivo token at rest (telephony/vault.py, D74)
 ]
 
 [dependency-groups]
@@ -27,4 +28,5 @@ api = [
     "python-multipart>=0.0.34",
     "pyjwt[crypto]>=2.15.1",
     "psycopg[binary]>=3.3.9",
+    "cryptography>=45",
 ]

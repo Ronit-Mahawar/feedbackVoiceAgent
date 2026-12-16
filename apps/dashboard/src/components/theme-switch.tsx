@@ -1,5 +1,5 @@
 import { Monitor, Moon, Sun } from 'lucide-react'
-import { useTheme } from 'next-themes'
+import { useTheme } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 
 const options = [
@@ -8,10 +8,10 @@ const options = [
   { value: 'system', label: 'Match my computer', icon: Monitor },
 ] as const
 
-/** Light, dark, or follow the computer's setting (D73). next-themes keeps the choice in this
- *  browser and sets the `dark` class on <html> before the page draws, so there is no flash. */
+/** Light, dark, or follow the computer's setting (D73). The choice is kept in this browser
+ *  (src/lib/theme.tsx), and index.html applies it before the page draws, so there is no flash. */
 export function ThemeSwitch({ className }: { className?: string }) {
-  const { theme = 'system', setTheme } = useTheme()
+  const { theme, setTheme } = useTheme()
   return (
     <div role="group" aria-label="Theme"
       className={cn('inline-flex items-center gap-0.5 rounded-md border bg-background p-0.5', className)}>

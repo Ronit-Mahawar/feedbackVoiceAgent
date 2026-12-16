@@ -85,12 +85,17 @@ export function saveBlob(blob: Blob, filename: string) {
 
 /** `keepPrevious` (D71): while a changed filter loads, keep showing what's on screen instead of
  *  going back to placeholders. Only for pages whose key changes by filters, not by record. */
-export function useApiQuery<T>(path: string, { keepPrevious = false }: { keepPrevious?: boolean } = {}) {
+export function useApiQuery<T>(path: string, { keepPrevious = false, poll }: {
+  keepPrevious?: boolean
+  /** How often to refresh, given what's loaded: e.g. every few seconds while a call rings (D74). */
+  poll?: (data: T | undefined) => number | false
+} = {}) {
   const api = useApi()
   return useQuery({
     queryKey: [path],
     queryFn: () => api<T>(path),
     placeholderData: keepPrevious ? keepPreviousData : undefined,
+    refetchInterval: poll ? (q) => poll(q.state.data) : undefined,
   })
 }
 

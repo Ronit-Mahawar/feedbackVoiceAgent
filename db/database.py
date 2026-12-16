@@ -16,6 +16,9 @@ Tables:
     calls        - one row per call: outcome, transcript, extraction status
     feedback     - structured feedback extracted from a call (1:1 with calls)
     escalations  - tickets raised during a call (live) or by the post-call check (post_call)
+    companies, products - one company per workspace and its product catalogue (D72)
+    phone_accounts - each workspace's Plivo sub-account and number (D74)
+    dial_attempts  - each time the dashboard rang a customer, and how it went (D74)
 """
 import json
 import os
@@ -25,6 +28,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -131,8 +135,31 @@ CREATE TABLE IF NOT EXISTS escalations (
     note        TEXT                              -- why a ticket was marked invalid
 );
 
+CREATE TABLE IF NOT EXISTS phone_accounts (
+    owner       TEXT PRIMARY KEY,                -- the workspace (D53); one Plivo sub-account each (D74)
+    provider    TEXT NOT NULL DEFAULT 'plivo',
+    auth_id     TEXT NOT NULL,                   -- the sub-account's Auth ID
+    auth_token  TEXT NOT NULL,                   -- encrypted (telephony/vault.py); never sent to the browser
+    number      TEXT NOT NULL,                   -- +91..., the business's number on that sub-account
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS dial_attempts (
+    id           TEXT PRIMARY KEY,               -- da_xxxxxxxx (D74)
+    owner        TEXT NOT NULL,
+    customer_id  TEXT NOT NULL,
+    provider     TEXT NOT NULL DEFAULT 'plivo',
+    status       TEXT NOT NULL,                  -- dialing | ringing | answered | ended | failed
+    reason       TEXT,                           -- why it failed, in plain words
+    request_uuid TEXT,                           -- Plivo's id for the request
+    call_uuid    TEXT,                           -- Plivo's id for the call, once answered or hung up
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_calls_customer ON calls(customer_id);
 CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(extraction_status);
+CREATE INDEX IF NOT EXISTS idx_dial_attempts_owner ON dial_attempts(owner, created_at);
 """
 
 # Columns added after the first release (D37). CREATE TABLE IF NOT EXISTS doesn't touch an
@@ -774,3 +801,81 @@ def seed_company(conn, owner: str) -> dict | None:
             names[key] = existing["id"] if existing else create_product(conn, owner, {"name": r["product"].strip()})
         conn.execute("UPDATE customers SET product_id = ? WHERE id = ?", (names[key], r["id"]))
     return get_company(conn, owner)
+
+
+# ---------- phone numbers and calls placed from the dashboard (D74) ----------
+
+def _now(minus: timedelta = timedelta()) -> str:
+    """The schema's timestamp text (UTC, like SQLite's datetime('now'))."""
+    return (datetime.now(timezone.utc) - minus).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_phone_account(conn, owner: str | None) -> dict | None:
+    """The workspace's Plivo sub-account, with the token still encrypted."""
+    if not owner:
+        return None
+    row = conn.execute("SELECT * FROM phone_accounts WHERE owner = ?", (owner,)).fetchone()
+    return dict(row) if row else None
+
+
+def save_phone_account(conn, owner: str, auth_id: str, encrypted_token: str, number: str) -> None:
+    conn.execute("""INSERT INTO phone_accounts (owner, provider, auth_id, auth_token, number, updated_at)
+                    VALUES (?, 'plivo', ?, ?, ?, ?)
+                    ON CONFLICT(owner) DO UPDATE SET auth_id = excluded.auth_id,
+                        auth_token = excluded.auth_token, number = excluded.number,
+                        updated_at = excluded.updated_at""",
+                 (owner, auth_id, encrypted_token, number, _now()))
+
+
+def delete_phone_account(conn, owner: str) -> None:
+    conn.execute("DELETE FROM phone_accounts WHERE owner = ?", (owner,))
+
+
+IN_FLIGHT = ("dialing", "ringing", "answered")
+STALE_AFTER = timedelta(minutes=20)  # longer than ringing plus the longest call
+
+
+def add_dial_attempt(conn, owner: str, customer_id: str) -> str:
+    aid = "da_" + secrets.token_hex(4)
+    now = _now()
+    conn.execute("""INSERT INTO dial_attempts (id, owner, customer_id, status, created_at, updated_at)
+                    VALUES (?, ?, ?, 'dialing', ?, ?)""", (aid, owner, customer_id, now, now))
+    return aid
+
+
+def update_dial_attempt(conn, attempt_id: str, **changes) -> None:
+    changes = {k: v for k, v in changes.items() if k in ("status", "reason", "request_uuid", "call_uuid")}
+    if changes:
+        conn.execute(f"UPDATE dial_attempts SET {', '.join(f'{k} = ?' for k in changes)}, updated_at = ? "
+                     "WHERE id = ?", (*changes.values(), _now(), attempt_id))
+
+
+def get_dial_attempt(conn, attempt_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM dial_attempts WHERE id = ?", (attempt_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _dial_view(row) -> dict:
+    """An attempt still "ringing" long after any call would have ended means Plivo never told us
+    how it went (the voice server was down, say): report it as unknown, not as ringing forever."""
+    a = dict(row)
+    if a["status"] in IN_FLIGHT and a["updated_at"] < _now(STALE_AFTER):
+        a.update(status="unknown", reason=a.get("reason") or "Plivo never said how the call went")
+    return a
+
+
+def calling_now(conn, customer_id: str) -> dict | None:
+    """An attempt for this customer that is still dialing, ringing or talking."""
+    row = conn.execute("""SELECT * FROM dial_attempts WHERE customer_id = ? AND updated_at >= ?
+                          ORDER BY created_at DESC, id DESC LIMIT 1""",
+                       (customer_id, _now(STALE_AFTER))).fetchone()
+    return dict(row) if row and row["status"] in IN_FLIGHT else None
+
+
+def latest_dial_attempts(conn, owner: str, days: int = 30) -> dict[str, dict]:
+    """Each customer's most recent attempt in the last `days` days, by customer id."""
+    out: dict[str, dict] = {}
+    for row in conn.execute("""SELECT * FROM dial_attempts WHERE owner = ? AND created_at >= ?
+                               ORDER BY created_at DESC, id DESC""", (owner, _now(timedelta(days=days)))):
+        out.setdefault(row["customer_id"], _dial_view(row))
+    return out

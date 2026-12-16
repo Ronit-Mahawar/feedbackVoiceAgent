@@ -1541,7 +1541,7 @@ Tests: 279 passed, 5 skipped.
 **Decided by Ronit:** a Light / Dark / Match-my-computer switch next to the account button, with warm dark colours like the sign-in page (proposed by Claude, accepted with "Yes, add it").
 
 **Changes:**
-- `main.tsx`: `next-themes` sets the `dark` class on `<html>` before the page draws. The default is the computer's setting; a choice is kept in this browser (`localStorage` key `charcha-theme`).
+- `src/lib/theme.tsx` keeps the `dark` class on `<html>` in step with the choice, and a few lines in `index.html` set it before the page draws. The default is the computer's setting; a choice is kept in this browser (`localStorage` key `charcha-theme`). (First built on `next-themes`, which renders a `<script>` inside React; React 19 logs that as an error, so D74 replaced it with this small provider.)
 - `components/theme-switch.tsx`: three icon buttons (sun, moon, monitor). They sit above the account row in the sidebar, and beside the account button in the narrow-screen header.
 - `index.css` `.dark`: warm browns (`#1c1a19` background, `#f2efe9` text, `#242220` cards). Sentiment colours are a little lighter so they read on dark cards. Neutral is dark (`#5a5650`) so the light text on the sentiment bar stays legible.
 - The Clerk account menu takes the page's colours, so it follows the theme too. The logo's orange square uses `--brand`.
@@ -1550,3 +1550,57 @@ Tests: 279 passed, 5 skipped.
 **Checks:** the dashboard type-checks. Checked in Chrome: in dark, Overview, Calls, a call, Escalations, Company, a campaign, Customers, Test call and the account menu; in light, Overview and a call. The choice survives a reload. No console errors.
 
 **Not done yet:** the narrow-screen header has not been checked by eye.
+
+## D74. Calls from the dashboard through each business's own Plivo number (decided by Ronit)
+
+**Problem:** to deploy, real customers must be called from a real number. Charcha shouldn't own numbers or pay for calls, and Indian numbers need the business's own KYC.
+
+**Decided by Ronit** (four questions, 2026-12-16):
+
+| Question | Options | Chosen |
+|---|---|---|
+| What a business gives Charcha | A Plivo sub-account's login · the main account's · either | **Sub-account** |
+| Where the voice agent runs | A server in Mumbai · Cloud Run in Mumbai · Pipecat Cloud's Mumbai region | **Server in Mumbai** (phase 2) |
+| How calls start | A Call button first · campaign launch · both | **Call button first** |
+| A customer calling back | Outbound only · the agent answers | **Outbound only** |
+
+**Why Mumbai:** Plivo's docs say Indian calls' voice traffic must be "anchored on servers located in India" (stated for SIP; not stated either way for audio streaming). It is also nearer Sarvam.
+
+**How it's built (phase 1):**
+- **`telephony/`**, used by both the dashboard API and the voice server, with no Pipecat or FastAPI imports:
+  - **`vault.py`:** `PHONE_SECRETS_KEY` (32 random bytes, base64, set on both servers) gives two keys. One encrypts the Plivo Auth Token in the database (AES-GCM). The other signs the call links: each names the workspace, the customer and the attempt, is for one purpose (answer and stream, or hang-up), and expires.
+  - **`plivo.py`:** Plivo's REST API with the standard library only. It checks the login and the number, places a call, builds the Stream XML (two-way 8 kHz mu-law), and checks Plivo's request signature (V3, as in Plivo's own SDK). Hang-up causes are given in plain words (busy, no answer, declined, number not in service).
+- **Storage:** `phone_accounts` (one per workspace: sub-account Auth ID, encrypted token, number) and `dial_attempts` (each ring from the dashboard: dialing, ringing, answered, ended or failed, with the reason). An attempt with no news for 20 minutes shows as "unknown" instead of ringing forever.
+- **Dashboard API:**
+  - `GET/PUT/DELETE /api/phone`. Saving checks the login and that the number is on that sub-account with Plivo first. A main account's Auth ID (starting `MA`) is refused, with the steps for a sub-account. The token is never sent back; leaving it empty keeps the saved one.
+  - `POST /api/customers/{id}/call`. It refuses customers without consent or a `+<country>` number, a workspace with no number, an unset server, or a voice server that doesn't answer its health check. It refuses a second call while one is ringing. Otherwise it asks Plivo to ring the customer from the business's number. Plivo's refusals are explained and recorded on the attempt.
+  - `GET /api/customers` adds the number and each customer's last attempt.
+- **Voice server (`agent/phone.py`):**
+  - `POST /plivo/answer/<link>`: checks the link and Plivo's signature with that business's token, marks the attempt answered, and answers with Stream XML to `/ws/<link>`.
+  - `POST /plivo/hangup/<link>`: records how the call ended.
+  - `/ws/<link>`: opens once. It checks consent again and that the customer belongs to that workspace, then builds Pipecat's Plivo serializer with the business's login, so the agent hangs up through their account, and runs the usual agent (channel `plivo`).
+  - D52's Twilio and Telnyx terminal calls still work. The server starts if either way is set up.
+- **Dashboard:**
+  - A **Phone number** card on the Company page, with the Plivo setup steps (India data region, KYC, landline-style number, sub-account), the form, Change and Disconnect.
+  - A **Call** button per consented customer on the Customers page. Below it is the last call's status, refreshed every 3 s while one rings or is under way.
+- **Agent:** a new rule, "Never offer or advertise other products, discounts or deals." That keeps it a service call, which Plivo's India rules allow on a landline-style number. (Default chosen by Claude; the prompt stays under D61's 6,000 characters.)
+- **Also:**
+  - The deployed API's CORS now allows PATCH and DELETE. Consent changes and product deletes (D72) would otherwise have failed from the deployed dashboard.
+  - `cryptography` is a declared dependency.
+  - Both Docker images copy `telephony/`.
+  - The dark-mode theme no longer uses `next-themes` (see D73).
+
+**Checks:** `tests/test_plivo_d74.py`, 26 tests (Plivo and the pipeline faked):
+- encryption and the signed links;
+- the signature algorithm against a hand-built string;
+- saving a number;
+- placing calls and every refusal;
+- one workspace not reaching another's customers or number;
+- the voice server's answer, hang-up and one-time stream.
+
+416 passed, 5 skipped. The dashboard type-checks.
+
+**Not done yet:**
+- **A real call.** It needs a Plivo India account with KYC, a number on a sub-account, `PHONE_SECRETS_KEY`, and ngrok with `PHONE_PUBLIC_HOST`. That call will confirm two things the docs leave open: that Plivo signs callbacks for sub-account calls with the sub-account's token, and the exact hang-up fields.
+- Checked in Chrome: the Phone number card (the server-setup message, the setup steps, the form) and the Customers page without a number (a link to connect one, no Call column). The console is clean. Not seen: the Call column with a connected number, which needs a real Plivo login.
+- Phase 2: the voice server on a Mumbai server with HTTPS, and browser test calls without Pipecat Cloud.

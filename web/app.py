@@ -31,6 +31,7 @@ import campaigns as cmp
 import customers as cust
 from db import database as db
 from db.database import ROOT, connect
+from telephony import plivo, vault
 from web import queries as q
 from web import talk
 from web.auth import dashboard_origins, require_user
@@ -42,7 +43,8 @@ app = FastAPI(title="Feedback calls")
 # The React dashboard (apps/dashboard) calls /api from its own origin once deployed;
 # in development Vite proxies /api, so this only matters later. Bearer tokens, no cookies.
 app.add_middleware(CORSMiddleware, allow_origins=dashboard_origins(), allow_credentials=False,
-                   allow_methods=["GET", "POST", "PUT"], allow_headers=["Authorization", "Content-Type"])
+                   allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+                   allow_headers=["Authorization", "Content-Type"])
 app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
 
 
@@ -369,6 +371,12 @@ class CustomerPatch(BaseModel):
 class CustomerImport(BaseModel):
     campaign_id: str
     csv: str
+
+
+class PhoneIn(BaseModel):
+    auth_id: str = ""
+    auth_token: str = ""       # empty keeps the saved token, when the Auth ID is the same
+    number: str = ""
 
 
 def problems(e) -> HTTPException:
@@ -777,10 +785,14 @@ def api_delete_product(product_id: str, owner: str = Depends(owner_of)):
 @api.get("/customers")
 def api_customers(owner: str = Depends(owner_of)):
     with connect() as conn:
+        account = db.get_phone_account(conn, owner)
         return {"customers": db.list_customers_of(conn, owner),
                 "campaigns": [{"id": c["id"], "name": c["name"]} for c in db.list_campaigns(conn, owner)],
                 "products": [{"id": p["id"], "name": p["name"]} for p in db.list_products(conn, owner)],
-                "limits": {"csv_rows": cust.CSV_MAX_ROWS, "languages": list(cust.LANGUAGES)}}
+                "limits": {"csv_rows": cust.CSV_MAX_ROWS, "languages": list(cust.LANGUAGES)},
+                # Calling from the dashboard (D74): the business's number, and each customer's last call.
+                "phone": {"connected": account is not None, "number": account["number"] if account else None},
+                "dials": db.latest_dial_attempts(conn, owner)}
 
 
 def _own_product(conn, product_id: str, owner: str) -> dict:
@@ -849,6 +861,131 @@ def api_update_customer(customer_id: str, body: CustomerPatch, owner: str = Depe
         if data:
             db.update_customer(conn, customer_id, data)
         return db.get_customer(conn, customer_id)
+
+
+# ---------- the business's own number: a Plivo sub-account (D74) ----------
+# The business rents an Indian number on Plivo, puts it on a sub-account, and gives Charcha that
+# sub-account's Auth ID and Auth Token. Plivo bills them for the calls. The token is encrypted
+# in the database and never sent back to the browser.
+
+def _phone_view(account: dict | None) -> dict | None:
+    if account is None:
+        return None
+    return {"auth_id": account["auth_id"], "number": account["number"], "updated_at": account["updated_at"]}
+
+
+def _not_ready(missing: list[str]) -> HTTPException:
+    return HTTPException(503, {"code": "phone_not_ready",
+                               "message": "Phone calls aren't set up on the server yet. " + " ".join(missing)})
+
+
+@api.get("/phone")
+def api_phone(owner: str = Depends(owner_of)):
+    with connect(read_only=True) as conn:
+        account = db.get_phone_account(conn, owner)
+    return {"missing": vault.missing_settings(), "account": _phone_view(account)}
+
+
+@api.put("/phone")
+def api_save_phone(body: PhoneIn, owner: str = Depends(owner_of)):
+    """Checks the login and the number with Plivo before saving anything."""
+    auth_id, token = body.auth_id.strip(), body.auth_token.strip()
+    number = re.sub(r"[\s()-]", "", body.number)
+    wrong = []
+    if not plivo.AUTH_ID.match(auth_id):
+        wrong.append("Paste the sub-account's Auth ID: letters and numbers, from the Plivo console.")
+    elif plivo.is_main_account(auth_id):
+        wrong.append("That's your main Plivo account's Auth ID. Create a sub-account (Account > "
+                     "Subaccounts), move the number to it, and use the sub-account's Auth ID and Token.")
+    if not plivo.E164.match(number):
+        wrong.append("Write the number with its country code, e.g. +918012345678.")
+    if wrong:
+        raise HTTPException(400, {"code": "invalid", "problems": wrong})
+    if missing := vault.missing_settings():
+        raise _not_ready(missing)
+    with connect(read_only=True) as conn:
+        current = db.get_phone_account(conn, owner)
+    if not token:
+        if not current or current["auth_id"] != auth_id:
+            raise HTTPException(400, {"code": "invalid", "problems": ["Paste the sub-account's Auth Token."]})
+        try:
+            token = vault.decrypt(current["auth_token"])
+        except vault.VaultError as e:
+            raise HTTPException(400, {"code": "invalid", "problems": [str(e)]})
+    try:  # outside the database connection: these are two calls to Plivo
+        plivo.check_login(auth_id, token)
+        plivo.check_number(auth_id, token, number)
+    except plivo.PlivoError as e:
+        raise HTTPException(400, {"code": "plivo", "problems": [str(e)]})
+    with connect() as conn:
+        db.save_phone_account(conn, owner, auth_id, vault.encrypt(token), number)
+        return {"missing": [], "account": _phone_view(db.get_phone_account(conn, owner))}
+
+
+@api.delete("/phone")
+def api_delete_phone(owner: str = Depends(owner_of)):
+    with connect() as conn:
+        db.delete_phone_account(conn, owner)
+    return {"missing": vault.missing_settings(), "account": None}
+
+
+def _voice_server_up(host: str) -> bool:
+    """agent/phone.py answers /healthz through its public address (ngrok, or the server)."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(f"https://{host}/healthz", headers={"ngrok-skip-browser-warning": "1"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as res:
+            return json.loads(res.read()).get("ok") is True
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        return False
+
+
+@api.post("/customers/{customer_id}/call", status_code=201)
+def api_call_customer(customer_id: str, owner: str = Depends(owner_of)):
+    """Ring a customer from the business's number. Plivo calls the voice server when they answer
+    (agent/phone.py), through links signed here that name this workspace, customer and attempt."""
+    with connect(read_only=True) as conn:
+        customer = _own_customer(conn, customer_id, owner)
+        account = db.get_phone_account(conn, owner)
+        busy = db.calling_now(conn, customer_id)
+    name = customer["name"]
+    if not customer.get("consented"):
+        raise HTTPException(400, {"code": "not_consented", "message": f"{name} hasn't agreed to be called."})
+    phone = re.sub(r"[\s()-]", "", customer.get("phone") or "")
+    if not plivo.E164.match(phone):
+        raise HTTPException(400, {"code": "bad_number",
+                                  "message": f"{name}'s number needs its country code, e.g. +919812345678."})
+    if account is None:
+        raise HTTPException(400, {"code": "no_phone", "message": "Connect your Plivo number on the Company page first."})
+    if missing := vault.missing_settings():
+        raise _not_ready(missing)
+    if busy:
+        raise HTTPException(409, {"code": "calling", "message": f"Already calling {name}."})
+    try:
+        token = vault.decrypt(account["auth_token"])
+    except vault.VaultError as e:
+        raise HTTPException(400, {"code": "phone_token", "message": str(e)})
+    host = vault.public_host()
+    if not _voice_server_up(host):
+        raise HTTPException(503, {"code": "voice_server_down",
+                                  "message": f"The voice server isn't answering at https://{host}. Start it "
+                                             "(uv run python agent/phone.py) and the tunnel or server in front of it."})
+    with connect() as conn:
+        attempt = db.add_dial_attempt(conn, owner, customer_id)
+    link = vault.sign({"c": customer_id, "o": owner, "a": attempt}, "stream", vault.STREAM_SECS)
+    hangup = vault.sign({"o": owner, "a": attempt}, "hangup", vault.HANGUP_SECS)
+    try:
+        request_uuid = plivo.place_call(account["auth_id"], token, account["number"], phone,
+                                        f"https://{host}/plivo/answer/{link}", f"https://{host}/plivo/hangup/{hangup}")
+    except plivo.PlivoError as e:
+        with connect() as conn:
+            db.update_dial_attempt(conn, attempt, status="failed", reason=str(e))
+        raise HTTPException(502 if (e.status or 0) >= 500 or e.status is None else 400,
+                            {"code": "plivo", "message": str(e)})
+    with connect() as conn:
+        db.update_dial_attempt(conn, attempt, status="ringing", request_uuid=request_uuid)
+        return db.get_dial_attempt(conn, attempt)
 
 
 # ---------- Talk: browser calls (D51; local bot D53) ----------

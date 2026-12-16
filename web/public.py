@@ -14,7 +14,8 @@ from web.auth import dashboard_origins
 
 app = FastAPI(title="Feedback calls API", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=dashboard_origins(), allow_credentials=False,
-                   allow_methods=["GET", "POST", "PUT"], allow_headers=["Authorization", "Content-Type"])
+                   allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+                   allow_headers=["Authorization", "Content-Type"])
 app.include_router(api)
 
 

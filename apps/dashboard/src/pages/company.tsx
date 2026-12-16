@@ -5,6 +5,7 @@ import { Plus, Trash2 } from 'lucide-react'
 import { Empty, PageHeader, Panel } from '@/components/bits'
 import { AccessProblem, Loading } from '@/components/layout'
 import { AgentFields, padProduct } from '@/components/setup-fields'
+import { PhoneNumber } from '@/components/phone-number'
 import { ProductFields } from '@/components/setup-fields'
 import { Problems } from '@/pages/campaigns'
 import { Badge } from '@/components/ui/badge'
@@ -41,6 +42,7 @@ export function CompanyPage() {
       <div className="grid gap-6 lg:grid-cols-12">
         <div className="space-y-6 lg:col-span-5">
           <CompanyForm key={JSON.stringify(data.company)} data={data} />
+          <PhoneNumber />
         </div>
         <div className="space-y-6 lg:col-span-7">
           <Products data={data} selected={selected} select={select} />

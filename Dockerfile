@@ -19,4 +19,5 @@ COPY ./agent agent
 COPY ./extraction extraction
 COPY ./db db
 COPY ./campaigns.py ./llm_provider.py ./
+COPY ./telephony telephony
 COPY ./data/customers.json data/customers.json

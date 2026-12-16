@@ -210,7 +210,20 @@ export interface CustomersResponse {
   campaigns: { id: string; name: string }[]
   products: { id: string; name: string }[]
   limits: { csv_rows: number; languages: string[] }
+  phone: { connected: boolean; number: string | null }  // the business's Plivo number (D74)
+  dials: Record<string, DialAttempt>                   // each customer's last call from the dashboard
 }
+
+/** A call placed from the dashboard through the business's Plivo sub-account (D74). */
+export interface DialAttempt {
+  id: string; customer_id: string
+  status: 'dialing' | 'ringing' | 'answered' | 'ended' | 'failed' | 'unknown'
+  reason: string | null; created_at: string; updated_at: string
+}
+
+export interface PhoneAccount { auth_id: string; number: string; updated_at: string }
+/** `missing`: what the server still needs (PHONE_SECRETS_KEY, PHONE_PUBLIC_HOST) before calls work. */
+export interface PhoneResponse { missing: string[]; account: PhoneAccount | null }
 
 export interface CampaignDetail {
   campaign_id: string
