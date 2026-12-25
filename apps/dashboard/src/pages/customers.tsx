@@ -1,9 +1,11 @@
 // The customers in this workspace's campaigns (decision.md D53): add one, upload a CSV,
 // and turn consent on or off. The agent only ever calls customers with consent (D9).
+// "Call" rings a customer from the business's own Plivo number (D74).
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { toast } from 'sonner'
-import { Empty, Panel } from '@/components/bits'
+import { Phone } from 'lucide-react'
+import { Empty, PageHeader, Panel } from '@/components/bits'
 import { AccessProblem, Loading } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -11,7 +13,8 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useApiMutation, useApiQuery } from '@/lib/api'
-import type { CustomerFull, CustomersResponse } from '@/lib/types'
+import { localTime } from '@/lib/format'
+import type { CustomerFull, CustomersResponse, DialAttempt } from '@/lib/types'
 import { Problems } from '@/pages/campaigns'
 
 const SAMPLE_CSV = 'name,phone,product,consented,language\nPriya Sharma,+919812345678,Acme blender,yes,hinglish\n'
@@ -20,8 +23,13 @@ function problemsOf(e: { problems: string[]; message: string } | null) {
   return e ? (e.problems.length ? e.problems : [e.message]) : []
 }
 
+const IN_FLIGHT: DialAttempt['status'][] = ['dialing', 'ringing', 'answered']
+
 export function CustomersPage() {
-  const { data, error, isPending } = useApiQuery<CustomersResponse>('/api/customers')
+  // While a call rings or is under way, refresh every 3 s to show how it went (D74).
+  const { data, error, isPending } = useApiQuery<CustomersResponse>('/api/customers', {
+    poll: (d) => (d && Object.values(d.dials ?? {}).some((a) => IN_FLIGHT.includes(a.status)) ? 3000 : false),
+  })
   const [params] = useSearchParams()
   if (isPending) return <Loading />
   if (error) return <AccessProblem error={error} />
@@ -41,35 +49,46 @@ export function CustomersPage() {
   const preferred = campaigns.some((c) => c.id === params.get('campaign')) ? params.get('campaign')! : campaigns[0].id
 
   return (
+    <>
+    <PageHeader title="Customers" sub="The people your agent calls. Only customers who agreed to be called can be called." />
     <div className="grid gap-6 lg:grid-cols-12">
       <Panel className="lg:col-span-8" title="Customers"
         sub="Only customers who agreed to be called can be called. Consent is off until you turn it on.">
+        {!data.phone?.connected && customers.length > 0 && (
+          <p className="mb-3 text-sm text-muted-foreground">
+            To call customers from here, <Link className="text-brand underline" to="/company">connect your Plivo number</Link> on the Company page.
+          </p>
+        )}
         {customers.length ? (
           <Table>
             <TableHeader><TableRow>
               <TableHead>Customer</TableHead><TableHead>Phone</TableHead><TableHead>Campaign</TableHead>
+              {data.phone?.connected && <TableHead>Call</TableHead>}
               <TableHead className="text-right">Agreed to calls</TableHead>
             </TableRow></TableHeader>
-            <TableBody>{customers.map((c) => <CustomerRow key={c.id} c={c} campaign={names[c.campaign_id] ?? c.campaign_id} />)}</TableBody>
+            <TableBody>{customers.map((c) => <CustomerRow key={c.id} c={c} campaign={names[c.campaign_id] ?? c.campaign_id}
+              canCall={!!data.phone?.connected} last={data.dials?.[c.id]} />)}</TableBody>
           </Table>
         ) : <Empty>No customers yet. Add one, or upload a CSV.</Empty>}
       </Panel>
 
       <div className="space-y-6 lg:col-span-4">
-        <AddCustomer campaigns={campaigns} preferred={preferred} languages={data.limits.languages} />
+        <AddCustomer campaigns={campaigns} preferred={preferred} languages={data.limits.languages} products={data.products ?? []} />
         <ImportCsv campaigns={campaigns} preferred={preferred} maxRows={data.limits.csv_rows} />
       </div>
     </div>
+    </>
   )
 }
 
-function CustomerRow({ c, campaign }: { c: CustomerFull; campaign: string }) {
+function CustomerRow({ c, campaign, canCall, last }: { c: CustomerFull; campaign: string; canCall: boolean; last?: DialAttempt }) {
   const save = useApiMutation<boolean, CustomerFull>('PATCH', () => `/api/customers/${c.id}`, (consented) => ({ consented }))
   return (
     <TableRow>
       <TableCell>{c.name}<div className="text-xs text-muted-foreground">{c.product ?? '-'}</div></TableCell>
       <TableCell className="tabular-nums text-muted-foreground">{c.phone}</TableCell>
       <TableCell><Link className="text-brand hover:underline" to={`/campaigns/${c.campaign_id}`}>{campaign}</Link></TableCell>
+      {canCall && <TableCell><CallCell c={c} last={last} /></TableCell>}
       <TableCell className="text-right">
         <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
           <input type="checkbox" className="size-4 accent-brand" checked={c.consented} disabled={save.isPending}
@@ -82,6 +101,36 @@ function CustomerRow({ c, campaign }: { c: CustomerFull; campaign: string }) {
         </label>
       </TableCell>
     </TableRow>
+  )
+}
+
+/** How the customer's last call from the dashboard went (D74), in a few words. */
+function callStatus(a: DialAttempt): { text: string; tone: string } {
+  switch (a.status) {
+    case 'dialing': case 'ringing': return { text: 'Ringing…', tone: 'text-brand' }
+    case 'answered': return { text: 'On the call', tone: 'text-pos' }
+    case 'ended': return { text: `Called ${localTime(a.created_at)}`, tone: 'text-muted-foreground' }
+    case 'failed': return { text: `${a.reason ?? 'Not reached'} · ${localTime(a.created_at)}`, tone: 'text-neg' }
+    default: return { text: `${a.reason ?? 'No result'} · ${localTime(a.created_at)}`, tone: 'text-muted-foreground' }
+  }
+}
+
+function CallCell({ c, last }: { c: CustomerFull; last?: DialAttempt }) {
+  const call = useApiMutation<void, DialAttempt>('POST', () => `/api/customers/${c.id}/call`)
+  if (!c.consented) return <span className="text-xs text-muted-foreground">Needs consent</span>
+  const busy = call.isPending || (!!last && IN_FLIGHT.includes(last.status))
+  const status = last && callStatus(last)
+  return (
+    <div className="space-y-1">
+      <Button size="sm" variant="outline" disabled={busy} aria-label={`Call ${c.name}`}
+        onClick={() => call.mutate(undefined, {
+          onSuccess: () => toast.success(`Ringing ${c.name}. The call shows under Calls once it's over.`),
+          onError: (err) => toast.error(err.message),
+        })}>
+        <Phone className="size-3.5" aria-hidden="true" />{call.isPending ? 'Calling…' : 'Call'}
+      </Button>
+      {status && <div className={`text-xs ${status.tone}`} title={last?.reason ?? undefined}>{status.text}</div>}
+    </div>
   )
 }
 
@@ -101,7 +150,9 @@ function CampaignPicker({ id, campaigns, value, onChange }: {
 
 interface NewCustomer { campaign_id: string; name: string; phone: string; product: string; consented: boolean; language_hint: string }
 
-function AddCustomer({ campaigns, preferred, languages }: { campaigns: { id: string; name: string }[]; preferred: string; languages: string[] }) {
+function AddCustomer({ campaigns, preferred, languages, products }: {
+  campaigns: { id: string; name: string }[]; preferred: string; languages: string[]; products: { id: string; name: string }[]
+}) {
   const empty = { name: '', phone: '', product: '', consented: false, language_hint: '' }
   const [campaign, setCampaign] = useState(preferred)
   const [f, setF] = useState(empty)
@@ -128,8 +179,12 @@ function AddCustomer({ campaigns, preferred, languages }: { campaigns: { id: str
         </div>
         <div className="space-y-2">
           <Label htmlFor="c-product">Product they bought</Label>
-          <Input id="c-product" maxLength={80} placeholder="e.g. Acme blender" value={f.product}
-            onChange={(e) => setF({ ...f, product: e.target.value })} />
+          {/* A name from the catalogue, or a new one, which the API adds to it (D72). */}
+          <Input id="c-product" list="c-products" maxLength={80} placeholder={products[0] ? `e.g. ${products[0].name}` : 'e.g. Acme blender'}
+            value={f.product} onChange={(e) => setF({ ...f, product: e.target.value })} />
+          <datalist id="c-products">{products.map((p) => <option key={p.id} value={p.name} />)}</datalist>
+          <p className="text-xs text-muted-foreground">Pick one of your products, or type a new one: it's added to the{' '}
+            <Link className="text-brand hover:underline" to="/company">Company page</Link>, where you can describe it.</p>
         </div>
         <div className="space-y-2">
           <Label htmlFor="c-lang">Language</Label>
@@ -179,7 +234,7 @@ function ImportCsv({ campaigns, preferred, maxRows }: { campaigns: { id: string;
           <Input key={inputKey} id="csv-file" type="file" accept=".csv,text/csv" required
             onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
           <p className="text-xs text-muted-foreground">
-            Columns: name, phone (required); product, consented (yes/no), language (optional).{' '}
+            Columns: name, phone (required); product (matched to your products, or added), consented (yes/no), language (optional).{' '}
             <a className="text-brand underline" download="customers-example.csv"
               href={`data:text/csv;charset=utf-8,${encodeURIComponent(SAMPLE_CSV)}`}>Example file</a>
           </p>

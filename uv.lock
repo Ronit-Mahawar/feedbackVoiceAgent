@@ -4477,6 +4477,7 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "indic-transliteration" },
     { name = "jinja2" },
@@ -4489,6 +4490,7 @@ dependencies = [
 
 [package.dev-dependencies]
 api = [
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "jinja2" },
     { name = "psycopg", extra = ["binary"] },
@@ -4503,6 +4505,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=0.40" },
+    { name = "cryptography", specifier = ">=45" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "indic-transliteration", specifier = ">=2.3" },
     { name = "jinja2", specifier = ">=3.1.6" },
@@ -4515,6 +4518,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 api = [
+    { name = "cryptography", specifier = ">=45" },
     { name = "fastapi", specifier = ">=0.165.0" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.9" },

@@ -1,0 +1,34 @@
+# The voice server on the Mumbai VM (decision.md D75). deploy/voice/startup.sh writes this to
+# /opt/charcha with a .env holding VOICE_IMAGE and VOICE_HOST, then runs `docker compose up`.
+# Only Caddy publishes ports: 80 for the certificate and the redirect, 443 for HTTPS and wss.
+services:
+  voice:
+    image: ${VOICE_IMAGE}
+    env_file: /etc/charcha/voice.env   # secrets, written root-only from Secret Manager
+    restart: unless-stopped
+    volumes:
+      - calls:/srv/calls
+    stop_grace_period: 30s
+    logging:
+      driver: local
+      options: { max-size: 20m, max-file: "5" }
+
+  caddy:
+    image: caddy:2.10
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      VOICE_HOST: ${VOICE_HOST}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data       # the certificate; keeping it avoids Let's Encrypt's limits
+      - caddy_config:/config
+    depends_on: [voice]
+    logging:
+      driver: local
+      options: { max-size: 20m, max-file: "5" }
+
+volumes:
+  calls: {}
+  caddy_data: {}
+  caddy_config: {}

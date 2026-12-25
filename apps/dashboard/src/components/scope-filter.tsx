@@ -5,10 +5,13 @@ import type { Scope } from '@/lib/types'
 const ALL = '__all__'
 
 /** Campaign (and optionally version) filter, kept in the URL like the Jinja pages' ?campaign=&version=. */
-export function ScopeFilter({ scope, withVersion = true }: { scope: Scope; withVersion?: boolean }) {
-  const [, setParams] = useSearchParams()
+export function ScopeFilter({ scope, withVersion = true, children }: {
+  scope: Scope; withVersion?: boolean; children?: React.ReactNode
+}) {
+  const [params, setParams] = useSearchParams()
   const set = (campaign: string | null, version: number | null) => {
-    const p = new URLSearchParams()
+    const p = new URLSearchParams(params)  // keep the date range and other filters (D70)
+    p.delete('campaign'); p.delete('version'); p.delete('page')
     if (campaign) p.set('campaign', campaign)
     if (campaign && version) p.set('version', String(version))
     setParams(p)
@@ -39,7 +42,26 @@ export function ScopeFilter({ scope, withVersion = true }: { scope: Scope; withV
           <Link className="text-brand underline-offset-4 hover:underline" to={`/campaigns/${scope.campaign}`}>Edit campaign</Link>
         </>
       )}
+      {children}
     </div>
+  )
+}
+
+export const RANGES: [string, string][] = [['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], [ALL, 'All time']]
+
+/** Date range (D70), kept in the URL as ?days=7|30|90; none means all time. */
+export function RangeFilter() {
+  const [params, setParams] = useSearchParams()
+  return (
+    <Select value={params.get('days') ?? ALL} onValueChange={(v) => {
+      const p = new URLSearchParams(params)
+      p.delete('page')
+      if (v === ALL) p.delete('days'); else p.set('days', v)
+      setParams(p)
+    }}>
+      <SelectTrigger className="w-40" aria-label="Date range"><SelectValue /></SelectTrigger>
+      <SelectContent>{RANGES.map(([v, l]) => <SelectItem key={v} value={v}>{l}</SelectItem>)}</SelectContent>
+    </Select>
   )
 }
 
@@ -49,8 +71,10 @@ export function useScopeQuery(withVersion = true) {
   const p = new URLSearchParams()
   const c = params.get('campaign')
   const v = params.get('version')
+  const d = params.get('days')
   if (c) p.set('campaign', c)
   if (c && v && withVersion) p.set('version', v)
+  if (d) p.set('days', d)
   const s = p.toString()
   return s ? `?${s}` : ''
 }

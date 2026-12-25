@@ -7,6 +7,7 @@
 calls
 data/*.db
 data/*.db-*
+data/backups/
 spike
 evals/results
 node_modules

@@ -110,7 +110,7 @@ def test_saving_creates_a_new_version_only_when_something_changed():
         assert save_campaign_version(conn, cmp.DEFAULT_CAMPAIGN_ID, {**v1, "agent_name": "Asha"}) == 2
         versions = campaign_versions(conn, cmp.DEFAULT_CAMPAIGN_ID)
     assert [v["version"] for v in versions] == [2, 1]
-    assert versions[1]["agent_name"] == "Maya"  # version 1 is never edited
+    assert versions[1]["agent_name"] == "Kabir"  # version 1 is never edited
 
 
 def test_campaign_names_get_unique_ids():

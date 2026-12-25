@@ -44,7 +44,80 @@ def _scope(scope: dict | None, alias: str = "c") -> tuple[str, list]:
         if scope.get("version"):
             sql += f" AND {alias}.campaign_version = ?"
             args.append(scope["version"])
+    if scope.get("since") and alias == "c":  # a date range (D70): calls only, never campaign versions
+        sql += f" AND {alias}.created_at >= ?"
+        args.append(scope["since"])
     return sql, args
+
+
+def is_demo(conn) -> bool:
+    """Whether the sample data is loaded (one query; /api/me used to run the whole overview)."""
+    return _scalar(conn, "SELECT COUNT(*) FROM feedback WHERE model = 'demo'") > 0
+
+
+def setup_status(conn, owner: str) -> dict:
+    """What a workspace has set up so far, for the getting-started steps (D70). One query."""
+    row = conn.execute("""
+        SELECT (SELECT COUNT(*) FROM campaigns WHERE owner = ?),
+               (SELECT COUNT(*) FROM products p WHERE p.owner = ? AND p.facts IS NOT NULL),  -- D72
+               (SELECT COUNT(*) FROM customers u JOIN campaigns k ON k.id = u.campaign_id
+                 WHERE k.owner = ? AND u.consented = 1),
+               (SELECT COUNT(*) FROM calls c JOIN campaigns k ON k.id = c.campaign_id WHERE k.owner = ?),
+               (SELECT COUNT(*) FROM feedback WHERE model = 'demo')""",
+                       (owner, owner, owner, owner)).fetchone()
+    return {"campaigns": row[0], "product_info": row[1] > 0, "customers": row[2], "calls": row[3],
+            "demo": row[4] > 0}  # whether the sample data is loaded, in the same round trip (D71)
+
+
+def search_calls(conn, scope: dict | None = None, *, outcome: str | None = None, sentiment: str | None = None,
+                 status: str | None = None, text: str | None = None, limit: int = 50, offset: int = 0) -> dict:
+    """The Calls page (D70): filtered, newest first, one page at a time, with the total count."""
+    w, a = _scope(scope)
+    if outcome:
+        w += " AND c.outcome = ?"
+        a.append(outcome)
+    if sentiment:
+        w += " AND f.overall_sentiment = ?"
+        a.append(sentiment)
+    if status:
+        w += " AND c.extraction_status = ?"
+        a.append(status)
+    if text:
+        w += " AND (LOWER(cu.name) LIKE ? OR cu.phone LIKE ? OR LOWER(COALESCE(cu.product, '')) LIKE ?" \
+             " OR LOWER(COALESCE(f.summary, '')) LIKE ?)"
+        like = f"%{text.lower()}%"
+        a += [like, f"%{text}%", like, like]
+    base = f"""FROM calls c JOIN customers cu ON cu.id = c.customer_id
+               LEFT JOIN feedback f ON f.call_id = c.id WHERE {w}"""
+    # The page and the total in one round trip (D71): COUNT(*) OVER () is the count before LIMIT.
+    rows = conn.execute(f"""
+        SELECT c.id, c.created_at, c.channel, c.duration_s, c.outcome, c.callback_time, c.customer_id,
+               c.extraction_status, c.extraction_error, c.campaign_id, c.campaign_version,
+               cu.name, cu.phone, cu.product, f.overall_sentiment, f.overall_rating, f.summary,
+               f.follow_up_needed, f.feedback_depth, f.topics, COUNT(*) OVER () AS total_rows
+        {base} ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?""", (*a, limit, offset)).fetchall()
+    calls = []
+    for r in rows:
+        r = dict(r, outcome_label=OUTCOME_LABELS.get(r["outcome"], r["outcome"] or "-"))
+        r["topics"] = json.loads(r["topics"]) if r.get("topics") else []
+        calls.append(r)
+    if calls:
+        total = calls[0]["total_rows"]
+        for c in calls:
+            del c["total_rows"]
+    else:  # past the last page (or nothing at all): count separately
+        total = _scalar(conn, f"SELECT COUNT(*) {base}", *a) if offset else 0
+    return {"calls": calls, "total": total}
+
+
+def calls_per_day(conn, scope: dict | None = None) -> list[dict]:
+    """Calls, and calls with feedback, per day (D70), for the overview's trend chart."""
+    w, a = _scope(scope)
+    return [dict(r) for r in conn.execute(f"""
+        SELECT substr(c.created_at, 1, 10) AS day, COUNT(*) AS calls,
+               SUM(CASE WHEN f.feedback_depth IS NOT NULL AND f.feedback_depth != 'none' THEN 1 ELSE 0 END) AS feedback
+        FROM calls c LEFT JOIN feedback f ON f.call_id = c.id WHERE {w}
+        GROUP BY substr(c.created_at, 1, 10) ORDER BY day""", a)]
 
 
 def topic_labels(conn, scope: dict | None = None) -> dict:
@@ -57,38 +130,53 @@ def topic_labels(conn, scope: dict | None = None) -> dict:
     return labels
 
 
+EXTRACTION_STATUSES = ["done", "skipped", "failed", "pending"]
+RECOMMEND = ["yes", "no", "maybe", "not_asked"]
+
+
 def overview(conn, scope: dict | None = None) -> dict:
+    """The overview's numbers in one round trip (D71): it used to be 11 queries, each a round
+    trip to the database (about 100 ms each from India to Neon in Singapore)."""
     w, a = _scope(scope)
-    fjoin = f"FROM feedback f JOIN calls c ON c.id = f.call_id WHERE {w}"
-    total = _scalar(conn, f"SELECT COUNT(*) FROM calls c WHERE {w}", *a)
-    with_feedback = _scalar(conn, f"SELECT COUNT(*) {fjoin} AND feedback_depth != 'none'", *a)
-    rating_avg, rating_n = conn.execute(
-        f"SELECT AVG(overall_rating), COUNT(overall_rating) {fjoin}", a).fetchone()
-    sentiment = dict(conn.execute(
-        f"SELECT overall_sentiment, COUNT(*) {fjoin} GROUP BY 1", a).fetchall())
-    recommend = dict(conn.execute(
-        f"SELECT would_recommend, COUNT(*) {fjoin} GROUP BY 1", a).fetchall())
+    sent = SENTIMENTS + ["unknown"]
+    cols = [
+        "(SELECT COUNT(*) FROM cs) AS calls",
+        "(SELECT COUNT(*) FROM cs WHERE callback_time IS NOT NULL) AS pending_callbacks",
+        "(SELECT COUNT(*) FROM escalations e WHERE e.status = 'open' AND e.call_id IN (SELECT id FROM cs))"
+        " AS open_escalations",
+        "(SELECT COUNT(*) FROM fb WHERE feedback_depth != 'none') AS with_feedback",
+        "(SELECT AVG(overall_rating) FROM fb) AS rating_avg",
+        "(SELECT COUNT(overall_rating) FROM fb) AS rating_n",
+        "(SELECT COUNT(*) FROM fb WHERE follow_up_needed = 1) AS follow_ups",
+        "(SELECT COALESCE(SUM(dropped_quotes), 0) FROM fb) AS dropped_quotes",
+        "(SELECT COUNT(*) FROM feedback WHERE model = 'demo') AS demo",
+        *[f"(SELECT COUNT(*) FROM cs WHERE extraction_status = '{x}') AS ex_{x}" for x in EXTRACTION_STATUSES],
+        *[f"(SELECT COUNT(*) FROM fb WHERE overall_sentiment = '{x}') AS s_{x}" for x in sent],
+        *[f"(SELECT COUNT(*) FROM fb WHERE would_recommend = '{x}') AS r_{x}" for x in RECOMMEND],
+    ]
+    r = dict(conn.execute(f"""
+        WITH cs AS (SELECT c.id, c.callback_time, c.extraction_status FROM calls c WHERE {w}),
+             fb AS (SELECT * FROM feedback WHERE call_id IN (SELECT id FROM cs))
+        SELECT {", ".join(cols)}""", a).fetchone())
+    total, with_feedback = r["calls"], r["with_feedback"]
+    recommend = {x: r[f"r_{x}"] for x in RECOMMEND if r[f"r_{x}"]}
     asked = sum(v for k, v in recommend.items() if k != "not_asked")
     return {
         "calls": total,
         "with_feedback": with_feedback,
         "feedback_rate": round(100 * with_feedback / total) if total else 0,
-        "rating_avg": round(rating_avg, 1) if rating_avg is not None else None,
-        "rating_n": rating_n,
-        "sentiment": {s: sentiment.get(s, 0) for s in SENTIMENTS + ["unknown"]},
+        "rating_avg": round(float(r["rating_avg"]), 1) if r["rating_avg"] is not None else None,
+        "rating_n": r["rating_n"],
+        "sentiment": {x: r[f"s_{x}"] for x in sent},
         "recommend": recommend,
         "recommend_yes_pct": round(100 * recommend.get("yes", 0) / asked) if asked else None,
         "recommend_asked": asked,
-        "follow_ups": _scalar(conn, f"SELECT COUNT(*) {fjoin} AND follow_up_needed = 1", *a),
-        "open_escalations": _scalar(
-            conn, f"SELECT COUNT(*) FROM escalations e JOIN calls c ON c.id = e.call_id "
-                  f"WHERE {w} AND e.status = 'open'", *a),
-        "pending_callbacks": _scalar(
-            conn, f"SELECT COUNT(*) FROM calls c WHERE {w} AND callback_time IS NOT NULL", *a),
-        "extraction": dict(conn.execute(
-            f"SELECT extraction_status, COUNT(*) FROM calls c WHERE {w} GROUP BY 1", a).fetchall()),
-        "dropped_quotes": _scalar(conn, f"SELECT COALESCE(SUM(dropped_quotes), 0) {fjoin}", *a),
-        "is_demo": _scalar(conn, "SELECT COUNT(*) FROM feedback WHERE model = 'demo'") > 0,
+        "follow_ups": r["follow_ups"],
+        "open_escalations": r["open_escalations"],
+        "pending_callbacks": r["pending_callbacks"],
+        "extraction": {x: r[f"ex_{x}"] for x in EXTRACTION_STATUSES if r[f"ex_{x}"]},
+        "dropped_quotes": int(r["dropped_quotes"] or 0),
+        "is_demo": r["demo"] > 0,
     }
 
 
@@ -181,6 +269,7 @@ def call_detail(conn, call_id: str) -> dict | None:
         return None
     call = dict(row)
     call["turns"] = json.loads(call["turns"])
+    call["context"] = json.loads(call["context"]) if call.get("context") else None  # what the agent knew (D72)
     call["outcome_label"] = OUTCOME_LABELS.get(call["outcome"], call["outcome"] or "-")
     fb = conn.execute("SELECT * FROM feedback WHERE call_id = ?", (call_id,)).fetchone()
     if fb:

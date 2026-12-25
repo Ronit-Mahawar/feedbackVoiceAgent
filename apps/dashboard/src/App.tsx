@@ -6,8 +6,10 @@ import { Layout, Loading, Logo } from '@/components/layout'
 import { Toaster } from '@/components/ui/sonner'
 import { ApiError } from '@/lib/api'
 import { CallPage } from '@/pages/call'
+import { CallsPage } from '@/pages/calls'
 import { CampaignPage } from '@/pages/campaign'
 import { CampaignsPage } from '@/pages/campaigns'
+import { CompanyPage } from '@/pages/company'
 import { CustomersPage } from '@/pages/customers'
 import { EscalationsPage } from '@/pages/escalations'
 import { OverviewPage } from '@/pages/overview'
@@ -62,8 +64,10 @@ export default function App() {
             <Routes>
               <Route element={<Layout />}>
                 <Route index element={<OverviewPage />} />
+                <Route path="calls" element={<CallsPage />} />
                 <Route path="calls/:id" element={<CallPage />} />
                 <Route path="escalations" element={<EscalationsPage />} />
+                <Route path="company" element={<CompanyPage />} />
                 <Route path="campaigns" element={<CampaignsPage />} />
                 <Route path="campaigns/:id" element={<CampaignPage />} />
                 <Route path="customers" element={<CustomersPage />} />

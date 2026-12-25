@@ -6,6 +6,9 @@ Open:  http://localhost:7860  in Chrome, click Connect, talk.
 Every call writes calls/<call_id>/:
     transcript.json - conversation + call outcome (input for Phase 3 extraction)
     latency.jsonl   - per-reply voice-to-voice latency with a per-stage breakdown
+    audio.wav       - the call's audio (D63): left = the customer as VAD and STT hear it
+                      (after RNNoise), right = the agent. audio.json says where it starts.
+                      RECORD_AUDIO=0 in .env turns it off.
 """
 import asyncio
 import json
@@ -13,6 +16,7 @@ import os
 import secrets
 import sys
 import time
+import wave
 from datetime import datetime
 from pathlib import Path
 
@@ -21,16 +25,19 @@ from loguru import logger
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from call import TOOLS, CallState, NotCallable, load_campaign, load_customer, run_tool, tools_for  # noqa: E402
+import campaigns as cmp  # noqa: E402
 import guards  # noqa: E402
 import language as lang  # noqa: E402
 import llm_provider  # noqa: E402
-from prompts import (CALL_CONNECTED, EMPTY_TURN_RESUME, IDLE_NUDGE, TIME_UP,  # noqa: E402
+from prompts import (CALL_CONNECTED, EMPTY_TURN_RESUME, IDLE_NUDGE, time_up,  # noqa: E402
                      build_system_prompt, opener)
-from services import check_env, make_llm, make_stt, make_tts  # noqa: E402
+from services import check_env, make_llm, make_stt, make_tts, warm_up_llm  # noqa: E402
+from reply_filters import EmptyReplyGuard, ThinkFilter  # noqa: E402
 from system_notes import SystemNoteFilter  # noqa: E402
 from goodbye import looks_like_goodbye  # noqa: E402
 from interruptions import StopWordsUserTurnStartStrategy  # noqa: E402
-from smart_turn import StrictSmartTurn  # noqa: E402
+from smart_turn import StrictSmartTurn, TranscriptTurnStop  # noqa: E402
+from call_events import CallEventRecorder  # noqa: E402
 
 from extraction.ingest import ingest_call  # noqa: E402  (ROOT is on sys.path via call.py)
 
@@ -41,6 +48,7 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer  # noqa: E402
 from pipecat.frames.frames import (EndFrame, EndWorkerFrame,  # noqa: E402
                                    Frame, FunctionCallResultProperties, LLMMessagesAppendFrame,
                                    TranscriptionFrame, TTSSpeakFrame)
+from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor  # noqa: E402
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # noqa: E402
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver  # noqa: E402
 from pipecat.pipeline.pipeline import Pipeline  # noqa: E402
@@ -58,7 +66,6 @@ from pipecat.runner.utils import create_transport  # noqa: E402
 from pipecat.services.llm_service import FunctionCallParams  # noqa: E402
 from pipecat.transports.base_transport import TransportParams  # noqa: E402
 from pipecat.turns.empty_user_turn import EmptyUserTurnConfig  # noqa: E402
-from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import TurnAnalyzerUserTurnStopStrategy  # noqa: E402
 from pipecat.turns.user_turn_strategies import UserTurnStrategies  # noqa: E402
 from pipecat.workers.runner import WorkerRunner  # noqa: E402
 
@@ -67,10 +74,15 @@ load_dotenv(ROOT / ".env", override=True)
 
 IDLE_SECS = 10          # silence before we check "are you still there?"
 GOODBYE_WAIT_SECS = 3   # after a goodbye spoken without end_call, silence this long hangs up (D35)
-SOFT_LIMIT_SECS = 240   # nudge the agent to wrap up
-HARD_LIMIT_SECS = 360   # end no matter what
+# The call's soft limit (nudge the agent to wrap up) and hard limit (end no matter what) come
+# from the campaign's call length (campaigns.LENGTHS, D68): 240/360 s standard, 120/180 s short.
 INTERRUPT_MIN_WORDS = 2  # non-backchannel words to cut the agent off; stop words need one (D38, D40, D58)
 INTERRUPT_VOICE_SECS = float(os.getenv("INTERRUPT_VOICE_SECS", "0.8"))  # or this long talking over it (D58)
+GOODBYE_CONFIRM_SECS = float(os.getenv("GOODBYE_CONFIRM_SECS", "2.0"))  # end_call can be called off this long (D65)
+GOODBYE_CALLED_OFF = ("[The customer kept talking while you were saying goodbye, so the call did not end. "
+                      "Listen to what they say now and respond to it; don't say goodbye again until they're done.]")
+RECORD_AUDIO = os.getenv("RECORD_AUDIO", "1") != "0"  # calls/<id>/audio.wav, to debug what VAD/STT heard (D63)
+RECORD_RATE = 16000     # what VAD and STT get; the agent's 24 kHz voice is resampled down to match
 
 def _daily_params():
     # Imported only when a Daily session starts (Pipecat Cloud's `createDailyRoom`, D45).
@@ -79,8 +91,8 @@ def _daily_params():
 
 
 def _phone_params():
-    # Phone calls through agent/phone.py (D52). create_transport adds the provider's serializer
-    # (Twilio or Telnyx: 8 kHz mu-law <-> the pipeline's rate) and hangs up on EndFrame.
+    # Phone calls through agent/phone.py (D52, D74). The provider's serializer (Twilio, Telnyx or
+    # Plivo: 8 kHz mu-law <-> the pipeline's rate) is added per call and hangs up on EndFrame.
     from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
     return FastAPIWebsocketParams(audio_in_enabled=True, audio_out_enabled=True,
                                   audio_in_filter=RNNoiseFilter())
@@ -93,6 +105,7 @@ transport_params = {
     "daily": _daily_params,
     "twilio": _phone_params,
     "telnyx": _phone_params,
+    "plivo": _phone_params,  # D74: agent/phone.py adds the serializer with the business's own login
 }
 
 
@@ -114,6 +127,25 @@ class CallLog:
             row["ttfb_ms"] = {m.processor: round(m.duration_secs * 1000) for m in breakdown.ttfb}
         with open(self.dir / "latency.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
+
+    def audio(self, pcm: bytes, sample_rate: int, num_channels: int, starts_at: float):
+        """Save the call's audio (D63). `starts_at` is when recording began, as time.time()."""
+        if not pcm:
+            return
+        with wave.open(str(self.dir / "audio.wav"), "wb") as w:
+            w.setnchannels(num_channels)
+            w.setsampwidth(2)
+            w.setframerate(sample_rate)
+            w.writeframes(pcm)
+        (self.dir / "audio.json").write_text(json.dumps({
+            # Second 0 of audio.wav is this many seconds into the call, the clock that
+            # latency.jsonl and turns.jsonl use for "t".
+            "starts_at_t": round(starts_at - self.started, 2),
+            "sample_rate": sample_rate,
+            "channels": ["customer, as VAD and STT hear it (after RNNoise)", "agent"][:num_channels],
+            "seconds": round(len(pcm) / (2 * num_channels * sample_rate), 1),
+        }, indent=2))
+        logger.info(f"🎙  saved call audio ({len(pcm) / (2 * num_channels * sample_rate):.0f} s)")
 
     def transcript(self, context: LLMContext, state: CallState, channel: str):
         (self.dir / "transcript.json").write_text(json.dumps({
@@ -143,7 +175,8 @@ def user_params(on_score=None) -> LLMUserAggregatorParams:
     - Stop: Smart Turn v3 decides when they've finished, with a stricter bar than Pipecat's
       default (agent/smart_turn.py, D57): the turn ends at once only when it's at least 85%
       sure, else after 1.2 s of silence (2.5 s when it's sure they're mid-thought, D58), so a
-      fast reply doesn't land in a mid-thought pause.
+      fast reply doesn't land in a mid-thought pause. When it's unsure, the final transcript
+      decides: a full sentence ends the turn after 0.25 s, a trailing filler waits 2.5 s (D61).
     - A turn with no words at all (noise that slipped through) makes the agent carry on
       where it left off instead of asking them to repeat.
     """
@@ -151,7 +184,7 @@ def user_params(on_score=None) -> LLMUserAggregatorParams:
         vad_analyzer=SileroVADAnalyzer(),
         user_turn_strategies=UserTurnStrategies(
             start=[StopWordsUserTurnStartStrategy(min_words=INTERRUPT_MIN_WORDS, voice_secs=INTERRUPT_VOICE_SECS)],
-            stop=[TurnAnalyzerUserTurnStopStrategy(turn_analyzer=StrictSmartTurn(on_score=on_score))]),
+            stop=[TranscriptTurnStop(turn_analyzer=StrictSmartTurn(on_score=on_score))]),
         empty_user_turn=EmptyUserTurnConfig(interrupted_prompt=EMPTY_TURN_RESUME),
         user_idle_timeout=IDLE_SECS,
     )
@@ -225,19 +258,32 @@ class GuardProcessor(FrameProcessor):
 async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str = "webrtc"):
     log = CallLog()
     cv = load_campaign(customer)  # fixed for the whole call (D37)
+    # How the agent comes across, as the campaign set it (D68): voice, its gender's Hindi verb
+    # forms, starting language and call length. Versions from before D68 get the old behaviour.
+    agent, length = cmp.agent_of(cv), cmp.length_of(cv)
     state = CallState(customer=customer, campaign_id=cv["campaign_id"], campaign_version=cv["version"],
-                      language=lang.start_language(customer))
-    stt, tts = make_stt(), make_tts()
-    llm = make_llm(build_system_prompt(customer, cv))
+                      language=lang.start_language(customer, cv), gender=agent["gender"],
+                      wrap_at=length["wrap_at"], end_at=length["end_at"],
+                      must_ask=[t["name"] for t in cmp.must_ask(cv)],
+                      context=cmp.call_context(cv))
+    stt, tts = make_stt(), make_tts(sarvam_voice=agent["voice"])
+    system_prompt = build_system_prompt(customer, cv)
+    llm = make_llm(system_prompt)
+    warm_tasks: list[asyncio.Task] = []
 
     # The context starts with a bracketed system note (Claude and Gemini want a user-role first
     # message); the scripted opener is then appended as the agent's first turn (D18).
     context = LLMContext(messages=[{"role": "user", "content": CALL_CONNECTED}],
                          tools=tool_schemas(cv, state.language))
+    output = transport.output()
+    # Every step of the call, timestamped, in events.jsonl; evals/call_report.py prints it (D66).
+    events = CallEventRecorder(log.dir / "events.jsonl", log.started, stt=stt, llm=llm, tts=tts, output=output)
+
     def _turn_score(probability: float, finished: bool):  # tuning data for D57
         with open(log.dir / "turns.jsonl", "a") as f:
             f.write(json.dumps({"t": round(time.time() - log.started, 2), "probability": round(probability, 3),
                                 "finished": finished}) + "\n")
+        events.write("score", probability=round(probability, 3), finished=finished)
 
     turn_params = user_params(on_score=_turn_score)
     turn_start = turn_params.user_turn_strategies.start[0]  # .close() makes the goodbye uninterruptible (D43)
@@ -250,13 +296,35 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
     tracker = LanguageTracker(state, lambda language: context.set_tools(tool_schemas(cv, language)))
     # GuardProcessor: rules the fast live LLMs (Sarvam, Qwen on Groq) don't keep by themselves (D56, D59).
     guard = [GuardProcessor(state)] if llm_provider.live_needs_guards() else []
-    pipeline = Pipeline([transport.input(), stt, tracker, user_agg, *guard, llm, SystemNoteFilter(), tts,
-                         transport.output(), assistant_agg])
+    # ThinkFilter: never speak Qwen's thinking text. EmptyReplyGuard: a reply with no text gets a
+    # short "could you say that again?" instead of silence (D61).
+    # Recorder: after the output, so it gets the customer's audio (already through RNNoise, as
+    # VAD and STT got it) and the agent's audio as it was played, lined up in time (D63).
+    recorder = (AudioBufferProcessor(sample_rate=RECORD_RATE, num_channels=2, auto_start_recording=True)
+                if RECORD_AUDIO else None)
+    pipeline = Pipeline([transport.input(), stt, tracker, user_agg, *guard, llm, ThinkFilter(), SystemNoteFilter(),
+                         EmptyReplyGuard(state, context), tts, output,
+                         *([recorder] if recorder else []), assistant_agg])
+
+    if recorder:
+        record_started = {"at": time.time()}
+
+        @recorder.event_handler("on_recording_started")
+        async def _on_recording_started(_rec):
+            record_started["at"] = time.time()
+
+        @recorder.event_handler("on_audio_data")
+        async def _on_audio(_rec, audio, sample_rate, num_channels):
+            # buffer_size=0: called once, when the call ends (EndFrame or CancelFrame)
+            try:
+                log.audio(audio, sample_rate, num_channels, record_started["at"])
+            except Exception as e:  # noqa: BLE001  a failed save must never break the call
+                logger.warning(f"🎙  couldn't save call audio: {e}")
 
     latency = UserBotLatencyObserver()
     worker = PipelineWorker(pipeline,
                             params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
-                            observers=[latency],
+                            observers=[latency, events],
                             # Default is CONTINUE: a dead STT/TTS leaves the customer talking to
                             # silence. On a real call it's better to hang up and retry later (Bug 5).
                             processor_unusable_policy=ProcessorUnusablePolicy.END)
@@ -270,13 +338,37 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         if params.function_name == "end_call":
             if state.language == lang.HINGLISH and lang.detect(state.goodbye) == lang.ENGLISH:
                 logger.warning(f"English goodbye in a Hinglish call (D54): {state.goodbye!r}")
-            # Don't run the LLM again; speak the goodbye, then end once audio has flushed.
+            # Don't run the LLM again; speak the goodbye. For GOODBYE_CONFIRM_SECS the customer can
+            # still call it off by talking on (D65); then it's spoken in full and the call ends.
             await params.result_callback(result, properties=FunctionCallResultProperties(run_llm=False))
-            turn_start.close()  # the goodbye is always spoken in full, then the call ends (D43)
+            turn_start.confirm_goodbye()
             await params.llm.push_frame(TTSSpeakFrame(state.goodbye))
-            await params.llm.push_frame(EndWorkerFrame(reason=state.outcome))
+            hang_up_pending["task"] = asyncio.create_task(_end_after_goodbye(state.outcome))
         else:
             await params.result_callback(result)
+
+    hang_up_pending: dict[str, asyncio.Task | None] = {"task": None}
+
+    async def _end_after_goodbye(reason: str):
+        await asyncio.sleep(GOODBYE_CONFIRM_SECS)
+        hang_up_pending["task"] = None
+        turn_start.close()  # from here the goodbye is always spoken in full, then the call ends (D43)
+        # Queued behind the goodbye's audio, so the worker ends once it has played.
+        await worker.queue_frames([EndWorkerFrame(reason=reason)])
+
+    async def _call_off_goodbye():
+        """They kept talking over an end_call goodbye (D65): the call goes on."""
+        task, hang_up_pending["task"] = hang_up_pending["task"], None
+        task.cancel()
+        turn_start.confirm_goodbye(False)
+        logger.info(f"👋 customer talked over the goodbye; call continues: {state.goodbye!r}")
+        state.ended, state.outcome, state.goodbye, state.ended_by = False, None, None, None
+        state.goodbyes_called_off += 1
+        events.write("note", text="customer talked over the goodbye: hang-up called off (D65)")
+        # Hear them out: no wrap or end guard on this answer or the next (guards.check).
+        answers = guards.count_answers(_message_text(m) for m in context.get_messages() if _message_text(m))
+        state.wrap_not_before = answers + 2
+        context.add_message({"role": "developer", "content": GOODBYE_CALLED_OFF})
 
     for t in TOOLS:
         llm.register_function(t["name"], handle_tool)
@@ -286,6 +378,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
             return
         state.ended, state.outcome, state.goodbye = True, outcome, goodbye
         state.ended_by = outcome
+        events.write("note", text=f"hanging up: {outcome}")
         turn_start.close()  # D43
         await worker.queue_frames([TTSSpeakFrame(goodbye), EndFrame()])
 
@@ -300,18 +393,21 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
             await worker.queue_frames([LLMMessagesAppendFrame(
                 messages=[{"role": "developer", "content": IDLE_NUDGE}], run_llm=True)])
         else:
-            await hang_up(lang.NO_RESPONSE_GOODBYE[state.language], "no_response")
+            await hang_up(lang.no_response_goodbye(state.language, state.gender), "no_response")
 
     @user_agg.event_handler("on_user_turn_stopped")
-    async def _on_user_spoke(_agg, *_args):
+    async def _on_user_spoke(_agg, *args):
         nonlocal idle_count
         idle_count = 0
+        strategy, message = (list(args) + [None, None])[:2]
+        events.write("turn_stop", by=type(strategy).__name__ if strategy else None,
+                     text=getattr(message, "content", None))
 
     async def call_timer():
-        await asyncio.sleep(SOFT_LIMIT_SECS)
+        await asyncio.sleep(length["soft_secs"])
         await worker.queue_frames([LLMMessagesAppendFrame(
-            messages=[{"role": "developer", "content": TIME_UP}], run_llm=False)])
-        await asyncio.sleep(HARD_LIMIT_SECS - SOFT_LIMIT_SECS)
+            messages=[{"role": "developer", "content": time_up(cv)}], run_llm=False)])
+        await asyncio.sleep(length["hard_secs"] - length["soft_secs"])
         await hang_up(lang.TIME_LIMIT_GOODBYE[state.language], "time_limit")
 
     timer: asyncio.Task | None = None
@@ -338,6 +434,7 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         # context as the agent's first turn, so the disclosure is guaranteed.
         await worker.queue_frames([TTSSpeakFrame(opener(customer, cv))])
         timer = asyncio.create_task(call_timer())
+        warm_tasks.append(asyncio.create_task(warm_up_llm(llm, system_prompt)))  # while the opener plays (D61)
 
     # ---------- goodbye without end_call (D35) ----------
     goodbye_wait: asyncio.Task | None = None
@@ -358,10 +455,14 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
         # The goodbye was already spoken, so end without saying anything more.
         state.ended, state.outcome, state.goodbye = True, "completed", text
         state.ended_by = "goodbye_detector"
+        events.write("note", text="goodbye spoken without end_call: hanging up (D35)")
         await worker.queue_frames([EndFrame()])
 
     @user_agg.event_handler("on_user_turn_started")
-    async def _on_user_started(_agg, *_args):
+    async def _on_user_started(_agg, *args):
+        events.write("turn_start", by=type(args[0]).__name__ if args else None)
+        if hang_up_pending["task"] and not hang_up_pending["task"].done():
+            await _call_off_goodbye()
         if goodbye_wait and not goodbye_wait.done():
             goodbye_wait.cancel()  # they're still talking: carry on with the call
             logger.info("Customer spoke after the goodbye; call continues")
@@ -371,6 +472,8 @@ async def run_bot(transport, customer: dict, handle_sigint: bool, channel: str =
             timer.cancel()
         if goodbye_wait:
             goodbye_wait.cancel()
+        if hang_up_pending["task"]:
+            hang_up_pending["task"].cancel()  # they hung up during the goodbye
         if not log.dir.joinpath("transcript.json").exists():
             log.transcript(context, state, channel)
             ingest_tasks.append(asyncio.create_task(_ingest(log.dir)))

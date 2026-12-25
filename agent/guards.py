@@ -118,10 +118,21 @@ def check(text: str, state, answers: int = 0) -> Guard:
                                  f"Otherwise keep listening. Speak {speak}.]"))
     if is_question(text):
         return Guard()  # answer their question first; wrap up on a later turn
-    if answers >= END_AT:
+    if answers < getattr(state, "wrap_not_before", 0):
+        return Guard()  # they talked through a goodbye (D65): hear them out before wrapping again
+    wrap_at = getattr(state, "wrap_at", None) or WRAP_AT  # the campaign's call length (D68)
+    end_at = getattr(state, "end_at", None) or END_AT
+    if answers >= end_at:
         return Guard("end", (f"[The call has gone on long enough. Call end_call now: thank them warmly and mention "
                              f"one specific thing they told you, in {speak}. Ask nothing more.]"), "end_call")
-    if answers >= WRAP_AT:
+    if answers >= wrap_at:
+        must = getattr(state, "must_ask", None) or []  # the campaign's must-ask topics (D69)
+        if must:
+            return Guard("wrap", ("[You have enough feedback. Don't open any new topic, except a must-ask topic you "
+                                  f"haven't covered yet ({', '.join(must)}): if one is left, ask about it briefly now. "
+                                  "Otherwise, if what they just said is unclear, one short follow-up about it is fine; "
+                                  "then thank them, mention one thing they told you, and call end_call. "
+                                  f"Speak {speak}.]"))
         return Guard("wrap", ("[You have enough feedback. Don't open any new topic. If what they just said is unclear, "
                               "one short follow-up about it is fine; otherwise thank them, mention one thing they told "
                               f"you, and call end_call. Speak {speak}.]"))

@@ -1,10 +1,13 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
 spike/audio/
 spike/results/
 calls/
 data/*.db
+data/backups/
 
 # Frontend (apps/, D39)
 node_modules/

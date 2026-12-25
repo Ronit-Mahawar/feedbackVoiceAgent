@@ -75,6 +75,18 @@ def test_a_stop_word_alone_cuts_the_agent_off(text):
     assert _starts([TALKING, partial(text)]) == 1
 
 
+@pytest.mark.parametrize("text", ["Kya?", "क्या", "Kaun?", "कौन", "kaise?", "कहाँ", "क्यों",
+                                  "What?", "huh?", "accha kya?", "हाँ कौन"])
+def test_a_short_question_cuts_the_agent_off(text):
+    # D64: in the 7 Dec demo a lone "Kya?" over the agent was thrown away
+    assert _starts([TALKING, partial(text)]) == 1
+
+
+@pytest.mark.parametrize("text", ["haan", "accha ji", "ठीक है", "Ya."])
+def test_backchannels_still_dont_interrupt_after_d64(text):
+    assert _starts([TALKING, partial(text), final(text)]) == 0
+
+
 def test_the_first_partial_with_a_stop_word_is_enough():
     # Probe: "रुक" arrived 1.1 s into a 3 s "Ruko ruko, ek minute, meri baat suniye."
     assert _starts([TALKING, partial("रुक")]) == 1

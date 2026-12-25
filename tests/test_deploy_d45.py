@@ -29,7 +29,7 @@ def test_pipecat_cloud_entry_point_exposes_the_bot():
     entry = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(entry)
     assert inspect.iscoroutinefunction(entry.bot)
-    assert set(entry._agent.transport_params) == {"webrtc", "daily", "twilio", "telnyx"}  # phone: D52
+    assert set(entry._agent.transport_params) == {"webrtc", "daily", "twilio", "telnyx", "plivo"}  # phone: D52, D74
 
 
 def test_images_keep_secrets_and_local_data_out():
@@ -48,7 +48,7 @@ def test_api_image_is_slim_and_self_contained():
     text = (ROOT / "Dockerfile.api").read_text()
     assert "--only-group api" in text
     copies = " ".join(line for line in text.splitlines() if line.startswith("COPY ./"))
-    for needed in ["./web", "./db", "./campaigns.py", "./customers.py", "data/customers.json"]:
+    for needed in ["./web", "./db", "./campaigns.py", "./customers.py", "./telephony", "data/customers.json"]:
         assert needed in copies, needed
     for not_needed in ["./agent", "./extraction", "llm_provider"]:
         assert not_needed not in copies, not_needed
@@ -70,7 +70,7 @@ def test_cloud_upload_and_deploy_keep_secrets_out():
     assert 'SECRETS="DATABASE_URL=${SECRET}:latest"' in script    # from Secret Manager
     assert 'PIPECAT_PUBLIC_KEY=${PIPECAT_SECRET}:latest' in script  # D51, also a secret
     assert '--set-secrets "$SECRETS"' in script
-    assert script.count("--data-file=-") == 2                       # values via stdin, not argv
+    assert script.count("--data-file=-") == 3                       # values via stdin, not argv (D75: + the phone key)
     env_block = script.split('<<YAML\n', 1)[1].split("\nYAML", 1)[0]
     assert "CLERK_JWKS_URL" in env_block                            # plain env vars...
     assert "DATABASE_URL" not in env_block and "PIPECAT_PUBLIC_KEY" not in env_block  # ...not secrets

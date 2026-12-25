@@ -16,13 +16,19 @@ Tables:
     calls        - one row per call: outcome, transcript, extraction status
     feedback     - structured feedback extracted from a call (1:1 with calls)
     escalations  - tickets raised during a call (live) or by the post-call check (post_call)
+    companies, products - one company per workspace and its product catalogue (D72)
+    phone_accounts - each workspace's Plivo sub-account and number (D74)
+    dial_attempts  - each time the dashboard rang a customer, and how it went (D74)
 """
 import json
 import os
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -46,8 +52,26 @@ CREATE TABLE IF NOT EXISTS campaign_versions (
     agent_name  TEXT NOT NULL,
     topics      TEXT NOT NULL,                   -- JSON [{id, name, learn}]
     triggers    TEXT NOT NULL,                   -- JSON [{id, when, severity}]
+    product     TEXT,                            -- JSON about the product, NULL = none (D67)
+    agent       TEXT,                            -- JSON voice/tone/language/length, NULL = defaults (D68)
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (campaign_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS companies (
+    owner           TEXT PRIMARY KEY,            -- the workspace's email (D53); one company each (D72)
+    name            TEXT NOT NULL,
+    support_contact TEXT,                        -- what the agent may give out
+    agent           TEXT,                        -- JSON: the agent's default name and settings
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS products (
+    id          TEXT PRIMARY KEY,
+    owner       TEXT NOT NULL,                   -- the workspace (D72)
+    name        TEXT NOT NULL,
+    facts       TEXT,                            -- JSON: description, issues, faqs, never (D67)
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS customers (
@@ -111,8 +135,31 @@ CREATE TABLE IF NOT EXISTS escalations (
     note        TEXT                              -- why a ticket was marked invalid
 );
 
+CREATE TABLE IF NOT EXISTS phone_accounts (
+    owner       TEXT PRIMARY KEY,                -- the workspace (D53); one Plivo sub-account each (D74)
+    provider    TEXT NOT NULL DEFAULT 'plivo',
+    auth_id     TEXT NOT NULL,                   -- the sub-account's Auth ID
+    auth_token  TEXT NOT NULL,                   -- encrypted (telephony/vault.py); never sent to the browser
+    number      TEXT NOT NULL,                   -- +91..., the business's number on that sub-account
+    updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS dial_attempts (
+    id           TEXT PRIMARY KEY,               -- da_xxxxxxxx (D74)
+    owner        TEXT NOT NULL,
+    customer_id  TEXT NOT NULL,
+    provider     TEXT NOT NULL DEFAULT 'plivo',
+    status       TEXT NOT NULL,                  -- dialing | ringing | answered | ended | failed
+    reason       TEXT,                           -- why it failed, in plain words
+    request_uuid TEXT,                           -- Plivo's id for the request
+    call_uuid    TEXT,                           -- Plivo's id for the call, once answered or hung up
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_calls_customer ON calls(customer_id);
 CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(extraction_status);
+CREATE INDEX IF NOT EXISTS idx_dial_attempts_owner ON dial_attempts(owner, created_at);
 """
 
 # Columns added after the first release (D37). CREATE TABLE IF NOT EXISTS doesn't touch an
@@ -127,6 +174,10 @@ _ADDED_COLUMNS = [
     ("escalations", "note", "TEXT"),
     ("calls", "latency", "TEXT"),
     ("campaigns", "owner", "TEXT"),  # lowercase email of the workspace it belongs to (D53)
+    ("campaign_versions", "product", "TEXT"),  # JSON: about the product (D67); NULL = none given
+    ("campaign_versions", "agent", "TEXT"),    # JSON: voice, tone, language, length (D68); NULL = defaults
+    ("customers", "product_id", "TEXT"),       # the product in the company's catalogue (D72)
+    ("calls", "context", "TEXT"),              # JSON: what the agent was told about company and product (D72)
 ]
 
 
@@ -269,6 +320,43 @@ def json_false(conn, alias: str, key: str) -> str:
 _PG_NOW = "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"  # same text as SQLite's datetime('now')
 _PG_READY: set[str] = set()  # schema created once per process, not on every request
 
+# Postgres connections are reused (D70). Opening one to Neon costs about 2.5 s from India (TLS
+# plus the server's own start-up), and every dashboard page made two, so pages took 10-15 s.
+# Idle connections wait here for the next request; one idle longer than _POOL_IDLE_SECS is
+# dropped instead of reused, because Neon suspends an idle database (5 minutes by default) and
+# that closes its connections. Each request still gets a connection of its own.
+_POOL_SIZE = int(os.getenv("DB_POOL_SIZE", "12"))  # a page load needs 9 at once (D71); spare room
+_POOL_IDLE_SECS = float(os.getenv("DB_POOL_IDLE_SECS", "240"))
+_BACKFILL_EVERY_SECS = 300
+_pool: dict[str, list[tuple["PostgresConn", float]]] = {}
+_pool_lock = threading.Lock()
+_last_backfill: dict[str, float] = {}
+
+
+def _borrow(url: str) -> "PostgresConn | None":
+    now = time.monotonic()
+    with _pool_lock:
+        idle = _pool.get(url, [])
+        while idle:
+            conn, since = idle.pop()
+            if now - since < _POOL_IDLE_SECS and not conn.raw.closed:
+                return conn
+            conn.close()  # too old: the server may have closed it
+    return None
+
+
+def _give_back(url: str, conn: "PostgresConn") -> None:
+    from psycopg.pq import TransactionStatus
+    if conn.raw.closed or conn.raw.info.transaction_status != TransactionStatus.IDLE:
+        conn.close()
+        return
+    with _pool_lock:
+        idle = _pool.setdefault(url, [])
+        if len(idle) < _POOL_SIZE:
+            idle.append((conn, time.monotonic()))
+            return
+    conn.close()
+
 
 def _setup(conn) -> None:
     if dialect(conn) == "postgres":
@@ -282,24 +370,48 @@ def _setup(conn) -> None:
 
 
 @contextmanager
-def connect(path: Path | None = None, url: str | None = None):
+def connect(path: Path | None = None, url: str | None = None, read_only: bool = False):
     """Open the DB, create tables, auto-seed customers on first use, commit on exit.
 
     Postgres if `url` is given or DATABASE_URL is set (and no explicit SQLite `path`).
+    `read_only` (D71): for requests that only read. On Postgres their queries run without a
+    transaction, so there's no COMMIT at the end: one round trip less per request.
     """
     url = url or (None if path else database_url())
     if url:
-        conn = PostgresConn(url)
+        conn = _borrow(url) or PostgresConn(url)
         try:
             if url not in _PG_READY:
                 _setup(conn)
                 _PG_READY.add(url)
-            else:
-                _backfill(conn)
+                _last_backfill[url] = time.monotonic()
+            elif time.monotonic() - _last_backfill.get(url, 0) > _BACKFILL_EVERY_SECS:
+                _backfill(conn)  # cheap, but three round trips: not on every request
+                _last_backfill[url] = time.monotonic()
             conn.commit()
+            if read_only:
+                conn.raw.autocommit = True
         except Exception:
             conn.close()
             raise
+        try:
+            yield conn
+            if not read_only:
+                conn.commit()
+        except BaseException:
+            try:
+                conn.raw.rollback()
+            except Exception:  # noqa: BLE001  a broken connection is closed below
+                pass
+            raise
+        finally:
+            if read_only and not conn.raw.closed:
+                try:
+                    conn.raw.autocommit = False  # pooled connections go back as they came
+                except Exception:  # noqa: BLE001  _give_back closes a broken one
+                    pass
+            _give_back(url, conn)
+        return
     else:
         path = path or db_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -351,15 +463,17 @@ def upsert_call(conn, call: dict) -> None:
     """Idempotent: re-ingesting the same call updates it instead of duplicating."""
     conn.execute(
         """INSERT INTO calls (id, customer_id, channel, duration_s, outcome, callback_time, turns,
-                              campaign_id, campaign_version, latency)
+                              campaign_id, campaign_version, latency, context)
            VALUES (:id, :customer_id, :channel, :duration_s, :outcome, :callback_time, :turns,
-                   :campaign_id, :campaign_version, :latency)
+                   :campaign_id, :campaign_version, :latency, :context)
            ON CONFLICT(id) DO UPDATE SET outcome=excluded.outcome, duration_s=excluded.duration_s,
                callback_time=excluded.callback_time, turns=excluded.turns,
                campaign_id=COALESCE(excluded.campaign_id, calls.campaign_id),
                campaign_version=COALESCE(excluded.campaign_version, calls.campaign_version),
-               latency=COALESCE(excluded.latency, calls.latency)""",
+               latency=COALESCE(excluded.latency, calls.latency),
+               context=COALESCE(excluded.context, calls.context)""",
         {"campaign_id": None, "campaign_version": None, **call,
+         "context": json.dumps(call["context"], ensure_ascii=False) if call.get("context") else None,
          "turns": json.dumps(call["turns"], ensure_ascii=False),
          # Kept in the database because on Pipecat Cloud the call's files are gone once the
          # session ends (D47).
@@ -422,6 +536,10 @@ def mark_escalation_invalid(conn, ticket: str, note: str) -> bool:
 def _version(row) -> dict:
     v = dict(row)
     v["topics"], v["triggers"] = json.loads(v["topics"]), json.loads(v["triggers"])
+    v["product"] = {**cmp.empty_product(), **json.loads(v["product"])} if v.get("product") else cmp.empty_product()
+    # NULL: the company's agent settings (D72; before D72 it meant the defaults, which a
+    # company created from an existing campaign starts with)
+    v["agent"] = cmp.agent_of({"agent": json.loads(v["agent"])}) if v.get("agent") else None
     return v
 
 
@@ -445,10 +563,13 @@ def create_campaign(conn, name: str, data: dict, campaign_id: str | None = None,
 
 def _insert_version(conn, campaign_id: str, number: int, v: dict) -> None:
     conn.execute(
-        """INSERT INTO campaign_versions (campaign_id, version, company, agent_name, topics, triggers)
-           VALUES (?, ?, ?, ?, ?, ?)""",
+        """INSERT INTO campaign_versions (campaign_id, version, company, agent_name, topics, triggers, product,
+                                           agent)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (campaign_id, number, v["company"], v["agent_name"],
-         json.dumps(v["topics"], ensure_ascii=False), json.dumps(v["triggers"], ensure_ascii=False)))
+         json.dumps(v["topics"], ensure_ascii=False), json.dumps(v["triggers"], ensure_ascii=False),
+         json.dumps(v["product"], ensure_ascii=False) if cmp.has_product(v.get("product")) else None,
+         json.dumps(cmp.agent_of(v)) if v.get("agent") else None))
 
 
 def save_campaign_version(conn, campaign_id: str, data: dict) -> int:
@@ -459,6 +580,15 @@ def save_campaign_version(conn, campaign_id: str, data: dict) -> int:
     current = latest_campaign_version(conn, campaign_id)
     if current is None:
         raise KeyError(campaign_id)
+    if data.get("product") is None:
+        # A form without the product section (the local HTML page) keeps what's there (D67).
+        data = {**data, "product": current["product"]}
+    if data.get("agent") is None and "use_company_agent" not in data:
+        data = {**data, "agent": current["agent"], "use_company_agent": current["agent"] is None}  # (D68, D72)
+    if data.get("topics") and not any("must" in t for t in data["topics"]):
+        # No must-ask flags sent at all (the local HTML page): keep each topic's flag (D69).
+        must = {t["id"] for t in current["topics"] if t.get("must")}
+        data = {**data, "topics": [{**t, "must": t.get("id") in must} for t in data["topics"]]}
     version = cmp.validate(data)
     if cmp.content_of(version) == cmp.content_of(current):
         return current["version"]
@@ -471,6 +601,18 @@ def get_campaign_version(conn, campaign_id: str, version: int) -> dict | None:
     row = conn.execute("""SELECT v.*, c.name FROM campaign_versions v JOIN campaigns c ON c.id = v.campaign_id
                           WHERE v.campaign_id = ? AND v.version = ?""", (campaign_id, version)).fetchone()
     return _version(row) if row else None
+
+
+def campaign_versions_by_key(conn, keys) -> dict:
+    """{(campaign_id, version): version} for several versions in one round trip (D71)."""
+    keys = {k for k in keys if k[0]}
+    if not keys:
+        return {}
+    ids = sorted({k[0] for k in keys})
+    rows = conn.execute(f"""SELECT v.*, c.name FROM campaign_versions v JOIN campaigns c ON c.id = v.campaign_id
+                            WHERE v.campaign_id IN ({", ".join("?" * len(ids))})""", ids).fetchall()
+    found = {(r["campaign_id"], r["version"]): r for r in rows}
+    return {k: _version(found[k]) for k in keys if k in found}
 
 
 def latest_campaign_version(conn, campaign_id: str) -> dict | None:
@@ -518,7 +660,7 @@ def customer_owner(conn, customer_id: str) -> tuple[bool, str | None]:
     return (row is not None, row["owner"] if row else None)
 
 
-CUSTOMER_FIELDS = ("name", "phone", "product", "consented", "language_hint", "campaign_id")
+CUSTOMER_FIELDS = ("name", "phone", "product", "product_id", "consented", "language_hint", "campaign_id")
 
 
 def add_customer(conn, data: dict) -> str:
@@ -557,3 +699,183 @@ def set_customer_campaign(conn, customer_id: str, campaign_id: str) -> bool:
 def calls_needing_extraction(conn) -> list[str]:
     return [r[0] for r in conn.execute(
         "SELECT id FROM calls WHERE extraction_status IN ('pending', 'failed') ORDER BY id")]
+
+
+# ---------- the company and its products (D72) ----------
+
+def get_company(conn, owner: str | None) -> dict | None:
+    if not owner:
+        return None
+    row = conn.execute("SELECT * FROM companies WHERE owner = ?", (owner,)).fetchone()
+    if row is None:
+        return None
+    c = dict(row)
+    c["agent"] = json.loads(c["agent"]) if c.get("agent") else {}
+    return c
+
+
+def save_company(conn, owner: str, company: dict) -> None:
+    """Create or replace the workspace's company (validated by campaigns.validate_company)."""
+    conn.execute("""INSERT INTO companies (owner, name, support_contact, agent) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(owner) DO UPDATE SET name = excluded.name,
+                        support_contact = excluded.support_contact, agent = excluded.agent,
+                        updated_at = excluded.updated_at""",
+                 (owner, company["name"], company.get("support_contact") or None,
+                  json.dumps(company.get("agent") or {}, ensure_ascii=False)))
+
+
+def _product(row) -> dict:
+    p = dict(row)
+    p["facts"] = {**cmp.empty_product(), **json.loads(p["facts"])} if p.get("facts") else cmp.empty_product()
+    return p
+
+
+def list_products(conn, owner: str) -> list[dict]:
+    """The catalogue, with how many of the workspace's customers bought each product."""
+    return [_product(r) for r in conn.execute("""
+        SELECT p.*, (SELECT COUNT(*) FROM customers u WHERE u.product_id = p.id) AS customers
+        FROM products p WHERE p.owner = ? ORDER BY LOWER(p.name)""", (owner,))]
+
+
+def get_product(conn, product_id: str | None) -> dict | None:
+    if not product_id:
+        return None
+    row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+    return _product(row) if row else None
+
+
+def product_named(conn, owner: str, name: str) -> dict | None:
+    row = conn.execute("SELECT * FROM products WHERE owner = ? AND LOWER(name) = LOWER(?)",
+                       (owner, name.strip())).fetchone()
+    return _product(row) if row else None
+
+
+def create_product(conn, owner: str, product: dict) -> str:
+    pid = "pr_" + secrets.token_hex(4)
+    while conn.execute("SELECT 1 FROM products WHERE id = ?", (pid,)).fetchone():
+        pid = "pr_" + secrets.token_hex(4)
+    facts = product.get("facts")
+    conn.execute("INSERT INTO products (id, owner, name, facts) VALUES (?, ?, ?, ?)",
+                 (pid, owner, product["name"],
+                  json.dumps(facts, ensure_ascii=False) if cmp.has_product(facts) else None))
+    return pid
+
+
+def update_product(conn, product_id: str, product: dict) -> None:
+    facts = product.get("facts")
+    conn.execute("UPDATE products SET name = ?, facts = ? WHERE id = ?",
+                 (product["name"], json.dumps(facts, ensure_ascii=False) if cmp.has_product(facts) else None,
+                  product_id))
+    # customers show the product's current name (the call keeps its own snapshot)
+    conn.execute("UPDATE customers SET product = ? WHERE product_id = ?", (product["name"], product_id))
+
+
+def delete_product(conn, product_id: str) -> None:
+    conn.execute("UPDATE customers SET product_id = NULL WHERE product_id = ?", (product_id,))
+    conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
+
+
+def seed_company(conn, owner: str) -> dict | None:
+    """A workspace from before D72 gets its company from its oldest campaign's latest version
+    (name, agent name and settings) and a catalogue from its customers' product names. Returns
+    the company, or None when the workspace has no campaign yet. Runs once: it does nothing
+    when the company exists."""
+    company = get_company(conn, owner)
+    if company:
+        return company
+    row = conn.execute("SELECT id FROM campaigns WHERE owner = ? ORDER BY created_at, id LIMIT 1",
+                       (owner,)).fetchone()
+    if row is None:
+        return None
+    v = latest_campaign_version(conn, row[0])
+    save_company(conn, owner, {"name": v["company"], "support_contact": "",
+                               "agent": {"name": v["agent_name"], **cmp.agent_of(v)}})
+    names: dict[str, str] = {}
+    for r in conn.execute("""SELECT u.id, u.product FROM customers u JOIN campaigns k ON k.id = u.campaign_id
+                             WHERE k.owner = ? AND u.product IS NOT NULL AND u.product_id IS NULL""", (owner,)):
+        key = r["product"].strip().lower()
+        if not key:
+            continue
+        if key not in names:
+            existing = product_named(conn, owner, r["product"])
+            names[key] = existing["id"] if existing else create_product(conn, owner, {"name": r["product"].strip()})
+        conn.execute("UPDATE customers SET product_id = ? WHERE id = ?", (names[key], r["id"]))
+    return get_company(conn, owner)
+
+
+# ---------- phone numbers and calls placed from the dashboard (D74) ----------
+
+def _now(minus: timedelta = timedelta()) -> str:
+    """The schema's timestamp text (UTC, like SQLite's datetime('now'))."""
+    return (datetime.now(timezone.utc) - minus).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_phone_account(conn, owner: str | None) -> dict | None:
+    """The workspace's Plivo sub-account, with the token still encrypted."""
+    if not owner:
+        return None
+    row = conn.execute("SELECT * FROM phone_accounts WHERE owner = ?", (owner,)).fetchone()
+    return dict(row) if row else None
+
+
+def save_phone_account(conn, owner: str, auth_id: str, encrypted_token: str, number: str) -> None:
+    conn.execute("""INSERT INTO phone_accounts (owner, provider, auth_id, auth_token, number, updated_at)
+                    VALUES (?, 'plivo', ?, ?, ?, ?)
+                    ON CONFLICT(owner) DO UPDATE SET auth_id = excluded.auth_id,
+                        auth_token = excluded.auth_token, number = excluded.number,
+                        updated_at = excluded.updated_at""",
+                 (owner, auth_id, encrypted_token, number, _now()))
+
+
+def delete_phone_account(conn, owner: str) -> None:
+    conn.execute("DELETE FROM phone_accounts WHERE owner = ?", (owner,))
+
+
+IN_FLIGHT = ("dialing", "ringing", "answered")
+STALE_AFTER = timedelta(minutes=20)  # longer than ringing plus the longest call
+
+
+def add_dial_attempt(conn, owner: str, customer_id: str) -> str:
+    aid = "da_" + secrets.token_hex(4)
+    now = _now()
+    conn.execute("""INSERT INTO dial_attempts (id, owner, customer_id, status, created_at, updated_at)
+                    VALUES (?, ?, ?, 'dialing', ?, ?)""", (aid, owner, customer_id, now, now))
+    return aid
+
+
+def update_dial_attempt(conn, attempt_id: str, **changes) -> None:
+    changes = {k: v for k, v in changes.items() if k in ("status", "reason", "request_uuid", "call_uuid")}
+    if changes:
+        conn.execute(f"UPDATE dial_attempts SET {', '.join(f'{k} = ?' for k in changes)}, updated_at = ? "
+                     "WHERE id = ?", (*changes.values(), _now(), attempt_id))
+
+
+def get_dial_attempt(conn, attempt_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM dial_attempts WHERE id = ?", (attempt_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def _dial_view(row) -> dict:
+    """An attempt still "ringing" long after any call would have ended means Plivo never told us
+    how it went (the voice server was down, say): report it as unknown, not as ringing forever."""
+    a = dict(row)
+    if a["status"] in IN_FLIGHT and a["updated_at"] < _now(STALE_AFTER):
+        a.update(status="unknown", reason=a.get("reason") or "Plivo never said how the call went")
+    return a
+
+
+def calling_now(conn, customer_id: str) -> dict | None:
+    """An attempt for this customer that is still dialing, ringing or talking."""
+    row = conn.execute("""SELECT * FROM dial_attempts WHERE customer_id = ? AND updated_at >= ?
+                          ORDER BY created_at DESC, id DESC LIMIT 1""",
+                       (customer_id, _now(STALE_AFTER))).fetchone()
+    return dict(row) if row and row["status"] in IN_FLIGHT else None
+
+
+def latest_dial_attempts(conn, owner: str, days: int = 30) -> dict[str, dict]:
+    """Each customer's most recent attempt in the last `days` days, by customer id."""
+    out: dict[str, dict] = {}
+    for row in conn.execute("""SELECT * FROM dial_attempts WHERE owner = ? AND created_at >= ?
+                               ORDER BY created_at DESC, id DESC""", (owner, _now(timedelta(days=days)))):
+        out.setdefault(row["customer_id"], _dial_view(row))
+    return out

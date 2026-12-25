@@ -1,7 +1,7 @@
 // Talks to the FastAPI JSON API (web/app.py). Every request carries the Clerk session token;
 // the API checks it and the email allow-list (web/auth.py).
 import { useAuth } from '@clerk/react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback } from 'react'
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? ''
@@ -62,9 +62,41 @@ export function useApi() {
   )
 }
 
-export function useApiQuery<T>(path: string) {
+/** A file from the API (CSV export, a call's recording) as a blob, with the login token (D70). */
+export function useApiBlob() {
+  const { getToken } = useAuth()
+  return useCallback(async (path: string): Promise<Blob> => {
+    const token = await getToken()
+    const res = await fetch(BASE + path, { headers: token ? { Authorization: `Bearer ${token}` } : {} })
+    if (!res.ok) throw await toError(res)
+    return res.blob()
+  }, [getToken])
+}
+
+/** Saves a blob as a file in the browser's downloads. */
+export function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const a = Object.assign(document.createElement('a'), { href: url, download: filename })
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+/** `keepPrevious` (D71): while a changed filter loads, keep showing what's on screen instead of
+ *  going back to placeholders. Only for pages whose key changes by filters, not by record. */
+export function useApiQuery<T>(path: string, { keepPrevious = false, poll }: {
+  keepPrevious?: boolean
+  /** How often to refresh, given what's loaded: e.g. every few seconds while a call rings (D74). */
+  poll?: (data: T | undefined) => number | false
+} = {}) {
   const api = useApi()
-  return useQuery({ queryKey: [path], queryFn: () => api<T>(path) })
+  return useQuery({
+    queryKey: [path],
+    queryFn: () => api<T>(path),
+    placeholderData: keepPrevious ? keepPreviousData : undefined,
+    refetchInterval: poll ? (q) => poll(q.state.data) : undefined,
+  })
 }
 
 /** A write that refreshes every cached read afterwards (the data is small). */

@@ -98,38 +98,47 @@
     --sidebar-ring: oklch(0.708 0 0);
 }
 
+/* Dark (D73): the warm browns of the sign-in page (#1c1a19, #f2efe9), not the template's grey.
+   The sentiment colours are a little lighter so they read on a dark card; neutral turns dark so
+   white-ish text on it stays legible. */
 .dark {
-    --background: oklch(0.145 0 0);
-    --foreground: oklch(0.985 0 0);
-    --card: oklch(0.205 0 0);
-    --card-foreground: oklch(0.985 0 0);
-    --popover: oklch(0.205 0 0);
-    --popover-foreground: oklch(0.985 0 0);
-    --primary: oklch(0.922 0 0);
-    --primary-foreground: oklch(0.205 0 0);
-    --secondary: oklch(0.269 0 0);
-    --secondary-foreground: oklch(0.985 0 0);
-    --muted: oklch(0.269 0 0);
-    --muted-foreground: oklch(0.708 0 0);
-    --accent: oklch(0.269 0 0);
-    --accent-foreground: oklch(0.985 0 0);
-    --destructive: oklch(0.704 0.191 22.216);
-    --border: oklch(1 0 0 / 10%);
-    --input: oklch(1 0 0 / 15%);
-    --ring: oklch(0.556 0 0);
-    --chart-1: oklch(0.87 0 0);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
-    --sidebar: oklch(0.205 0 0);
-    --sidebar-foreground: oklch(0.985 0 0);
-    --sidebar-primary: oklch(0.488 0.243 264.376);
-    --sidebar-primary-foreground: oklch(0.985 0 0);
-    --sidebar-accent: oklch(0.269 0 0);
-    --sidebar-accent-foreground: oklch(0.985 0 0);
-    --sidebar-border: oklch(1 0 0 / 10%);
-    --sidebar-ring: oklch(0.556 0 0);
+    --brand: #ec8b45;
+    --pos: #4189e0;
+    --neg: #ec5b5a;
+    --mid: #5a5650;
+    --serious: #f0925f;
+    --critical: #ee5a55;
+    --background: #1c1a19;
+    --foreground: #f2efe9;
+    --card: #242220;
+    --card-foreground: #f2efe9;
+    --popover: #2a2825;
+    --popover-foreground: #f2efe9;
+    --primary: #f2efe9;
+    --primary-foreground: #1c1a19;
+    --secondary: #2f2c29;
+    --secondary-foreground: #f2efe9;
+    --muted: #2b2926;
+    --muted-foreground: #aaa59c;
+    --accent: #33302c;
+    --accent-foreground: #f2efe9;
+    --destructive: #ec5b5a;
+    --border: rgb(242 239 233 / 10%);
+    --input: rgb(242 239 233 / 15%);
+    --ring: #ec8b45;
+    --chart-1: #e6e1d8;
+    --chart-2: #aaa59c;
+    --chart-3: #7e7970;
+    --chart-4: #5f5b54;
+    --chart-5: #403d38;
+    --sidebar: #181716;
+    --sidebar-foreground: #f2efe9;
+    --sidebar-primary: #ec8b45;
+    --sidebar-primary-foreground: #1c1a19;
+    --sidebar-accent: #2b2926;
+    --sidebar-accent-foreground: #f2efe9;
+    --sidebar-border: rgb(242 239 233 / 8%);
+    --sidebar-ring: #ec8b45;
 }
 
 @layer base {

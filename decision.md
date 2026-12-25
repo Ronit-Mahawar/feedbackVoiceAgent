@@ -1305,3 +1305,373 @@ Synthetic audio flatters every provider (D13), and Sarvam's own voice may flatte
 **Not done yet:**
 - Deepgram and Cartesia not run: `DEEPGRAM_API_KEY` and `CARTESIA_API_KEY` are empty.
 - No real recordings: `spike/audio/` was empty, so the clips above are synthetic. Real voices (`spike/record.py`) are the test that counts.
+
+## D61. Cut reply latency: transcript-aware turn end, LLM warm-up and safeguards, shorter prompt, latency report (decided by Ronit)
+
+**Problem:** median reply 2.0 s (16 Qwen replies, 4 Dec), against an 800 ms target. Turn detection alone was ~1.07 s: Smart Turn rarely reaches D57's 0.85, so most turns ended on the 1.2 s silence timer. Sehaj's Bumblebee (same Pipecat, same Qwen on Groq) runs at 0.64-0.92 s; the comparison showed which of its ideas apply here.
+
+**Decided by Ronit ("implement all four"):**
+
+1. **The transcript as a second end-of-turn signal** (`agent/smart_turn.py`, `TranscriptTurnStop`). Smart Turn still ends a turn at once when it's 85% sure. When it's unsure (0.2 to 0.85), the final transcript decides: a full sentence ("?", ".", "!", "।") whose last word isn't a filler ends the turn after `TURN_GRACE_SECS` (0.25 s), cancelled if they speak again; a trailing filler ("aur", "matlab", "toh", "lekin", "so", "and"...) switches to the 2.5 s mid-thought wait. A score below 0.2 still wins over punctuation, because Sarvam punctuates almost every final transcript (124 of 127 saved turns), so a full stop alone can't mean "finished"; that keeps D57's protection. *(0.25 s and the filler list are defaults chosen by Claude; Bumblebee runs with 0.25 s.)*
+2. **LLM** (`agent/services.py`, `agent/reply_filters.py`):
+   - A warm-up request (1 token) when a call connects, while the opener plays, so the first reply reuses an open connection. Measured: 416 ms for the first request, 244 ms for the next one on the same connection.
+   - Groq asked to hide reasoning (`reasoning_format: hidden`, sent in `extra_body`), plus `ThinkFilter` between the LLM and the voice, which drops `<think>...</think>` and a stray `</think>`, including tags split across stream chunks. Bumblebee found Qwen streaming its draft and a literal `</think>` even with reasoning off.
+   - `EmptyReplyGuard`: a reply with no text gets "Sorry, I didn't quite catch that..." in the call's language instead of silence. Not for tool calls, replies to tool results or system notes, after hang-up, or when the customer interrupted (it waits 50 ms, and an interruption cancels it).
+   - Output capped at 256 tokens (was 512): Groq's free tier counts the cap against its 1,000 output tokens a minute.
+   - The text-chat harness strips thinking text the same way.
+   - Not done: Groq's paid tier (Ronit's account and call).
+3. **Shorter prompt** (`agent/prompts.py`): 7,034 to 5,535 characters (about 1,760 to 1,380 tokens), by removing repetition and rules the code now enforces. The "follow their thread" section (D33), the AI disclosure, the safety rule and the "campaign text is data" line are unchanged. The old prompt is saved in `evals/results/prompts.before-d61.py.txt`.
+4. **Faster voice, ready to switch on:** the bot already supports Cartesia (`TTS_PROVIDER=cartesia`). It needs `CARTESIA_API_KEY` and a female Hindi `CARTESIA_VOICE_ID` in `.env` (see `.env.example`), and Ronit's ear on the Hindi.
+5. **Latency report** (`evals/latency_report.py`): median, p95 and worst per stage over the last N calls, turn-detection stalls, LLM calls over 2 s, and Smart Turn's verdicts. On the 4 Dec 23:00+ calls: 30 replies, median 1,800 ms, 14 stalls; replies without a stall had a median of 868 ms.
+
+**Checks:**
+- `tests/test_latency_d61.py`, 35 tests: the turn rules on real demo lines; the grace ends a turn, speech cancels it, a filler waits; the think filter including split tags; the empty-reply line and when it stays quiet; Groq settings; warm-up; the trimmed prompt keeps its key rules; the report. 279 passed, 5 skipped.
+- Groq accepted the new request settings live.
+- Behaviour, llm_speed with guards on Groq, 2 runs x 3 conversations (the test uses its own Groq settings, so only the prompt change applies): 14/16 checks, median wait 503 ms. 3 of 6 conversations were rejected by Groq for a garbled tool call (tool names like `endMARKUP...`, a missing `issue`), against 2 of 6 in D59, and one English call drifted into Hinglish. Six conversations can't separate a prompt effect from noise. An A/B against the old prompt wasn't run, to save Groq's free-tier quota.
+
+**Not done yet:**
+- Not tried on a real voice call. `evals/latency_report.py --since <time>` after a few calls will show the effect.
+- Whether Sarvam's final transcripts punctuate mid-thought pauses, which would end turns early.
+- Groq rejecting garbled tool calls (D59) is still open.
+
+## D62. The agent is a man, Kabir, to match its voice (decided by Ronit)
+
+**Problem:** the agent was "Maya" and spoke Hindi in the feminine ("baat kar rahi hoon", "karungi"), but `SARVAM_SPEAKER` isn't set, so Sarvam's bulbul:v3 uses its default voice "shubh", which is male. Calls had a male voice with a female name and grammar.
+
+**Decided by Ronit:** a male name, **Kabir** (chosen from Kabir / Aditya / Dev / Aarav; names already used for demo customers were left out). The existing Acme campaign is updated by Claude.
+
+**Changes:**
+- Default campaign `agent_name` "Kabir" (`campaigns.py`), and the dashboard's hint text.
+- Masculine Hindi in the scripted lines: opener "baat kar raha hoon ... Acme ka AI assistant ... call kar raha hoon" (`language.py`); no-response goodbye "call karunga"; empty-reply line "samajh nahi paaya" (`reply_filters.py`).
+- Prompt: "You are a man: in Hindi use masculine forms for yourself", and its examples changed to "samajh gaya".
+- Database (Postgres): campaign `acme-feedback` got **version 2** with agent Kabir (topics and triggers unchanged). Version 1 (Maya) is kept, so past calls still show the version they used. A JSON backup of version 1 was taken first.
+- `.env.example`: the Cartesia voice suggestion is now a male Hindi voice ("Dev"), and `SARVAM_SPEAKER=shubh` is documented.
+
+**Not changed:** demo data (`db/demo.py`), the extraction gold set and test fixtures. They are recorded past calls, so "Maya" stays there. The agent's gender is global, not per campaign: a business that names its agent "Priya" would still get masculine grammar and the male voice.
+
+Tests: 279 passed, 5 skipped.
+
+## D63. Every call saves its audio, to see what VAD and STT actually heard (decided by Ronit)
+
+**Problem:** live calls show misheard lines that tests don't. In the 7 Dec 02:11 demo Sarvam heard "Kaun ho?" during the opener as "Kono.", and a later reply as "Tab bahut chori ho gayi." ("then a lot of theft happened"). Earlier the same morning Deepgram returned Arabic-script and Telugu text, or nothing, for Hindi. On the 12 test clips the bot's input chain is fine: Sarvam streaming STT had a 3.7% word error rate, 4.4% with the RNNoise filter in front (only "driving" heard as "riding"). But those clips are TTS voices, and nothing recorded what the bot heard on a live call, so a mic, room, echo or STT fault couldn't be told apart.
+
+**Decided by Ronit:** record calls in the bot (rather than only re-recording the test sentences with `spike/record.py`).
+
+**Change** (`agent/bot.py`): Pipecat's `AudioBufferProcessor` sits after the output transport and saves `calls/<id>/audio.wav` when the call ends:
+- 16 kHz stereo. Left: the customer exactly as VAD and STT got it (the transport applies RNNoise before any frame enters the pipeline). Right: the agent's voice as played, resampled from 24 kHz. Both are lined up in time, so echo of the agent's voice in the customer's channel is visible.
+- `calls/<id>/audio.json` gives `starts_at_t`: second 0 of the wav is that many seconds into the call, the clock `latency.jsonl` and `turns.jsonl` use.
+- On by default; `RECORD_AUDIO=0` turns it off. About 64 KB per second (about 4 MB per minute), kept in memory until the call ends. A failed save is logged and never breaks the call. `calls/` is git-ignored.
+- The opener already tells the customer the call is recorded. On Pipecat Cloud the files land on the container's disk and are lost with it; uploading them is not done.
+
+**Checks:** `tests/test_call_audio_d63.py`, 4 tests: the wav and its start time are written; nothing is written without audio; customer audio lands on the left and the agent's on the right with the bot's recorder settings. 283 passed, 5 skipped.
+
+**Not done yet:** a script to cut a moment out of `audio.wav` and re-run it through STT.
+
+## D64. A short question said over the agent stops it: "Kya?", "Kaun?" (decided by Ronit)
+
+**Problem:** in the 7 Dec 02:45 demo the customer said "Kya?" 0.4 s into the agent's answer. Smart Turn scored it 0.97 (finished), but a turn never started: while the agent talks, the start rule (D58) needs 2 words that aren't backchannels, a stop word, or 0.8 s of talking, and "Kya?" was one short word. The agent talked on and the question was thrown away. Smart Turn only judges, from the audio, whether the customer has finished; it never counts words.
+
+**Decided by Ronit:** short question words count as stop words, so one of them alone cuts the agent off.
+
+**Change** (`agent/interruptions.py`): `QUESTION_WORDS`, added to `STOP_WORDS`: kya, kyaa, kaun, kon, kaise, kahan, kahaan, kyun, kyon, kab, what, who, huh, pardon, and in Devanagari क्या, कौन, कैसे, कहाँ, कहां, क्यों, क्यूं, कब, व्हाट, पार्डन (Sarvam's partials are in Devanagari). Backchannels ("haan", "accha", "ya") still never interrupt. "Haan?" isn't added: it's also the most common backchannel, and the transcript rarely keeps the question mark.
+
+**Risk:** a sentence the customer starts over the agent that contains one of these words ("kya bataun...") now stops the agent at that word, a little sooner than the 2-word rule would. That is the intended behaviour for a customer who talks over the agent.
+
+**Checks:** `tests/test_interruptions_d40.py`: a lone "Kya?", "क्या", "Kaun?", "What?" and others cut the agent off; "haan", "accha ji", "ठीक है", "Ya." still don't. 298 passed, 5 skipped.
+
+## D65. The agent stops talking over the customer's pauses (decided by Ronit)
+
+**Problem:** in the 7 Dec 02:56 demo the agent talked over the customer three times, and once hung up on them. From the call's audio (D63), the customer took 0.35-0.45 s breaths between sentences of a complaint:
+- Smart Turn scored those breaths 0.93-0.98 ("finished"). VAD reports a stop after 0.2 s of silence, so the turn ended at once, and Sarvam's reply was ready about 0.5 s later.
+- When the customer went on, the turn only restarted on their first transcribed word (0.5-0.75 s), so a reply already playing ran 0.65 s over them.
+- After "Bijli toh pehle din se hi ganda le raha hai." the wrap guard (D56) asked for end_call, and the goodbye can't be interrupted (D43): the agent spoke over "But kaatne waali cheez toh do teen din mein start ho gayi thi" for about 10 s and hung up.
+
+**Research** (how others handle it): Pipecat's default starts a turn from VAD; LiveKit waits at least 0.3-0.5 s and uses VAD for barge-in; Deepgram holds `end_call` until the turn is confirmed and drops it if the user resumes. Smart Turn v3's own results show more false "finished" calls in Hindi (4.40%) than English (2.64%).
+
+**Decided by Ronit:** fixes 1, 2 and 4 of the four proposed (not 3: a text check like "Dekh." ending a turn).
+
+**Changes:**
+1. **Talking again drops a reply before it plays** (`agent/interruptions.py`): after the customer's turn ends and before the agent's first sound, VAD hearing them starts a turn at once, which cancels the reply in progress. When the agent is just waiting, the first word still starts a turn (a cough doesn't), and while it speaks the D58/D64 barge-in rules are unchanged.
+2. **A minimum silence** (`agent/smart_turn.py`): however sure Smart Turn is, a turn ends only after `TURN_MIN_SILENCE_SECS` (0.4 s) of silence; talking in that time keeps the turn open. Costs up to 0.2 s per reply. With 1, a pause up to about 0.6 s is now caught before the reply plays (0.4 s floor + about 0.4 s to write and voice the reply, minus VAD's 0.2 s to hear them).
+3. **A goodbye can be called off** (`agent/bot.py`): after end_call the goodbye is spoken, but for `GOODBYE_CONFIRM_SECS` (2 s) the customer can call it off with real words (2 that aren't backchannels or thanks/goodbyes, or a stop word). Then the goodbye stops, the call goes on, a note tells the LLM they kept talking, and the wrap and end guards skip this answer and the next. "Thank you, bye" over the goodbye doesn't call it off. After the 2 s the goodbye is uninterruptible as before (D43) and the call ends when it has played. `CallState.goodbyes_called_off` counts it.
+
+**Checks:** `tests/test_turns_d65.py`, 14 tests: a resumed turn drops the reply; a sound while the agent waits starts nothing; the minimum silence holds a sure turn and a 0.35 s breath keeps it open; thanks over a goodbye don't call it off, "बट काटने" and "Ruko" do; the guards wait after a called-off goodbye. 312 passed, 5 skipped.
+
+**Not done yet:** tried on a live call. Also seen in the demo and left for later: the complaint about power use and poor cutting raised no support ticket, because the problem guard's word list doesn't match "vahiyaat" or "dikkatein".
+
+## D66. A step-by-step timeline of every call, and a command to read it (decided by Ronit)
+
+**Problem:** to see what happened in a demo, the evidence was split: `latency.jsonl`, `turns.jsonl`, `transcript.json` and `audio.wav` in the call folder, and everything else (STT partials and finals with times, why a turn started or ended, what was sent to the LLM, what it answered, what went to the voice) only in the bot's console log. That log isn't kept with the call and mixes calls together.
+
+**Decided by Ronit:** record every step per call and add a command that prints it.
+
+**Changes:**
+- `agent/call_events.py`: `CallEventRecorder`, a Pipecat observer, writes `calls/<id>/events.jsonl`: VAD start/stop, STT partials and finals, Smart Turn scores, turn start/stop with the strategy that decided, the messages added to the LLM's context since its last request (the customer's turn, guard notes, tool results, system notes), the LLM's reply with its first-token time, tool calls, each text sent to the voice, when the agent's audio started and stopped, interruptions, errors, and the bot's own notes (a goodbye called off, a hang-up). Each frame is recorded once, at the hop that defines it (from the STT, into the LLM, into the voice). A failed write is logged and never breaks the call. The full system prompt isn't repeated: it's fixed per call (`agent/prompts.py`).
+- `evals/call_report.py`: prints a call as a timeline. Partials are folded into "×N, last: ..." unless `--partials`; each STT final shows how long after the customer stopped it came; each agent reply shows its latency split by stage (from `latency.jsonl`); each time the customer or agent starts talking shows the second in `audio.wav`. `--list` lists recent calls. Run it with no argument for the latest call.
+- "t" is the same clock everywhere: seconds since the call started.
+
+**Checks:** `tests/test_call_events_d66.py`, 6 tests: each step recorded once at the right hop, only new context messages per LLM request, tool calls, a failed write is harmless, the printed timeline. 318 passed, 5 skipped.
+
+**Not done yet:** checked on a live call. Calls made before D66 have no `events.jsonl`.
+
+## D67. Campaigns say what the product is, so the agent can answer questions (decided by Ronit)
+
+**Problem:** in the 10 Dec demo the customer asked "do you make the blenders yourselves, or buy them wholesale?" The agent had no product facts beyond the customer record (product name, dates), so it answered with end_call. Businesses had nowhere to describe their product.
+
+**Decided by Ronit:** a campaign has an "About the product" section with all four parts proposed: description and features, known issues with what to say, FAQs, and things never to promise. Phase 1 of three (Phase 2: agent setup, Phase 3: must-ask topics).
+
+**Changes:**
+- `campaigns.py`: `product` = {description (400 chars), issues [{issue, reply}] (up to 4), faqs [{q, a}] (up to 6), never [str] (up to 4)}, each line capped at 200 characters and flattened to one line like all business text (no new prompt sections, no long text). All optional; half-filled pairs and over-limit text are reported with the other problems. New campaigns start with none, so another business never inherits Acme's facts.
+- `db/database.py`: `campaign_versions.product` (JSON text, NULL = none), added to existing SQLite and Postgres tables on connect. Part of the version, so changing product info is a new version like any other change. A save that doesn't send the section (the local HTML page) keeps the current product info.
+- `agent/prompts.py`: an "### About the product" block inside the business's own section ("Facts from the company, for answering questions. Don't add to them."), only when there is product info. A new rule for every campaign: answer a product or company question from it; if it isn't there, say so, escalate with trigger "other" (the existing rule for questions it can't answer) and carry on. "A question is never a reason to end the call."
+- API and dashboard: the Campaign page has an "About the product" section with fixed slots, like topics and triggers; the API returns the limits.
+- The `acme-feedback` campaign got version 3 with demo product facts for the PowerBlend 600 (invented for the demo, editable on the Campaigns page). Versions 1 and 2 are unchanged; a JSON backup of all campaign versions was taken first.
+
+**Checks:** `tests/test_product_d67.py`, 11 tests: cleaning and limits, optional, new campaigns start empty, saved as a version and read back, a save without the section keeps it, old databases get the column, the prompt block and its absence, the question rule, the API. 329 passed, 5 skipped.
+
+**Not done yet:** a live call asking a product question. About 300-500 more prompt tokens with a full product section; latency not measured yet.
+
+## D68. Campaigns set how the agent comes across: voice and gender, tone, starting language, call length (decided by Ronit)
+
+**Problem:** only the agent's name could be set. The voice came from `.env`, the agent was always male (D62), the tone, the starting language (from each customer's record) and the call length (wrap up after 4 answers, about 4 minutes) were fixed in code for every business.
+
+**Decided by Ronit:** all four settings, tone as fixed presets rather than free text (free text would go into the prompt). Phase 2 of 3 (D67 was phase 1).
+
+**Changes:**
+- `campaigns.py`: `agent` = {gender, voice, tone, language, length}, fixed choices only:
+  - **voice:** Sarvam bulbul:v3 voices by gender, from Sarvam's voice list, kept to names Pipecat also knows: 14 male (shubh first, the voice used before) and 9 female (priya first, Sarvam's recommended female voice for Hindi). A voice must match the gender; a gender with no voice picked gets its first.
+  - **tone:** friendly (relaxed, chatty) · warm (the wording used before D68: "casual and warm, like a friendly support person") · formal ("aap" and "ji", complete sentences, no slang).
+  - **starting language:** follow each customer's record (as before) · always Hinglish · always English. The customer can still switch mid-call (D54).
+  - **call length:** standard (wrap-up note after 4 real answers, end_call forced after 6, time nudge at 4 min and hang-up at 6, as before) · short (2 and 4 answers, 2 and 3 min). The prompt's numbers ("about four questions", "two-to-four minute chat") follow.
+  - Versions from before D68 have no agent settings and get the defaults, which are exactly the old behaviour: no existing campaign changes until someone picks something.
+- `db/database.py`: `campaign_versions.agent` (JSON), added on connect; a save without it keeps the current settings.
+- The agent's gender sets its own Hindi verb forms everywhere: the prompt rule ("You are a woman: ... samajh gayi, main bata rahi hoon, karungi"), its examples, the scripted opener ("baat kar rahi hoon"), the "can't hear you" goodbye ("karungi") and the "didn't catch that" line ("paayi"). `CallState.gender`, `wrap_at`, `end_at` carry it through the call; `agent/guards.py` uses the call's limits.
+- `agent/services.py`: `make_tts(sarvam_voice=...)` uses the campaign's voice; `SARVAM_SPEAKER` in `.env` is now only the fallback. Cartesia and ElevenLabs keep their `.env` voice, so with those the gender only changes the grammar.
+- Dashboard: a "The agent" section with five dropdowns, labels from the API. Changing the gender picks that gender's recommended voice. The hint says to pick an agent name that matches; the name and gender aren't checked against each other.
+
+**Checks:** `tests/test_agent_setup_d68.py`, 14 tests: defaults equal the old behaviour, recommended voice per gender, only fixed choices, voice must match gender, voices are Sarvam's and Pipecat's, stored as a version and kept when not sent, the default prompt unchanged, a female/formal/short/English prompt, gendered scripted lines, fixed starting language, short calls wrap up sooner, the campaign's voice wins over `.env`, the API. 343 passed, 5 skipped.
+
+**Not done yet:** a live call with a female voice and a short campaign. Kabir (acme-feedback) is unchanged: male, shubh, warm, follows the customer, standard.
+
+## D69. Must-ask topics: covered before wrapping up, and flagged when a call missed one (decided by Ronit)
+
+**Problem:** every campaign topic counted the same: a background checklist the agent brings in "as openings appear", and wraps up without once the customer's main point is heard. A business couldn't say "this one we always need".
+
+**Decided by Ronit:** must-ask topics are listed first in the prompt with an instruction to cover them before wrapping up, and after the call any must-ask topic that wasn't covered is flagged ("prompt + missed flag", not live tracking during the call). Phase 3 of 3 (D67, D68).
+
+**Changes:**
+- `campaigns.py`: a topic can have `"must": true` (stored only when true, so versions from before compare equal and an unchanged form saves no new version). A call length limits them: at most 2 for a short call (it wraps up after about 2 answers), up to all 4 for standard. `must_ask(version)` and `missed_must_ask(version, feedback)`.
+- Prompt (`agent/prompts.py`): a "### Must ask before you wrap up" block ahead of the usual checklist ("Cover each of these before you say goodbye, at a natural opening once their own points are explored, and skip one only if they've already covered it or don't want to talk."). With no must-ask topics the section is exactly as before; with all four there's no empty checklist.
+- Wrap-up note (`agent/guards.py`): when the call reaches its wrap-up point it names the must-ask topics: "Don't open any new topic, except a must-ask topic you haven't covered yet (...): if one is left, ask about it briefly now." The forced end (END_AT) and "done", "safety" and "problem" are unchanged. `CallState.must_ask` carries the names.
+- **Missed flag:** the post-call extraction already sorts feedback into campaign topics. A must-ask topic with nothing extracted is "missed". Calls with no feedback (busy, declined, dropped, not extracted) aren't flagged: their outcome already explains it. Shown on the call's dashboard page ("Missed must-ask: ...") and by `evals/call_report.py`.
+- Dashboard: a "Must ask" checkbox on each topic, and a warning when more are ticked than the call length allows (the limit comes from the API).
+- The local HTML campaign page has no checkbox; saving there keeps each topic's flag.
+
+**Checks:** `tests/test_must_ask_d69.py`, 12 tests: stored only when true, the short-call limit, saved as a version and kept by the HTML page, the prompt block and its order, the prompt unchanged without must-ask, no empty checklist, the wrap-up note, the bot passes the names on, the missed flag and when it's not raised, the report line, the API. 355 passed, 5 skipped.
+
+**Not done yet:** no topic is must-ask in the Acme campaign (tick them on the Campaigns page). Not tried on a live call. "Covered" means the extraction found feedback on the topic, so a topic the agent asked about but the customer didn't answer still shows as missed.
+
+## D70. A faster dashboard, redesigned like production call platforms (decided by Ronit)
+
+**Problem:** every dashboard page sat on grey placeholders for 10-15 s, and the UI didn't look or work like a production product. Measured from India: each API request opened a new TLS connection to Neon Postgres (2.6-3.2 s; the database is in AWS `ap-southeast-1`, Singapore, about 170-250 ms per round trip), re-ran backfill queries, and `/api/me` ran the whole overview (8+ queries) only to learn whether demo data was loaded. The page only started loading its own data once `/api/me` had finished. Compared with Retell's call history, Vapi's call logs and ElevenLabs' conversation history, the dashboard had no calls page, no recording playback, no date ranges or trends, and one long campaign form.
+
+**Decided by Ronit:** the speed fix and the UI redesign first (before outbound campaign calling, billing and compliance).
+
+**Changes:**
+- **Speed** (`db/database.py`, `web/app.py`, `web/queries.py`): Postgres connections are reused (a small pool, `DB_POOL_SIZE` 4; a connection idle over `DB_POOL_IDLE_SECS` 240 s is dropped because Neon suspends idle databases); the backfill runs at most every 5 minutes instead of on every request; `/api/me` is one query for demo data plus one for setup status; pages load their data at the same time as `/api/me`. Measured: a repeat request's connection cost went from about 3.2 s to 0 ms; the overview's own queries still take about 1.1 s because of the round trips to Singapore.
+- **Layout:** a left sidebar grouped Results (Overview, Calls, Escalations) / Setup (Campaigns, Customers) / Try it (Test call), a top bar with the same links on small screens, a page header on every page, and loading placeholders shaped like the page.
+- **Calls page** (`/calls`, new): search (name, phone, product, summary), filters (campaign, date range, outcome, sentiment, extraction status), 25 per page with a total, flags for failed extraction, missed must-ask topics (D69) and follow-ups, and **Export CSV** with the same filters (up to 5,000 calls; cells starting with =, +, - or @ get a leading apostrophe so a spreadsheet won't run them as formulas). Filters live in the URL.
+- **Call page:** a **recording player** (D63, fetched with the login token), a **Step by step** tab from events.jsonl (D66) with each reply's latency, and when extraction failed, the reason in plain words ("The extraction model's account has run out of credit") with a **Retry extraction** button (`POST /api/calls/{id}/extract`, only for failed or pending calls). Recording and timeline are served only to the call's workspace and only for ids shaped like the bot's (no path tricks).
+- **Campaign editor:** tabs Agent · Product · Goals · Escalation with one save for all, **See results** and **Test call** buttons (the Test call page opens as one of the campaign's customers, `?customer=`).
+- **Overview:** a date range (7 / 30 / 90 days / all time) for every number, a calls-per-day chart (calls that gave feedback darker), and a getting-started checklist ticked off from what the workspace really has (campaign, product info, consenting customers, a call), shown until all four are done.
+- **Times** are shown in the viewer's time zone (stored in UTC): a 02:04 call in India no longer shows as 20:34 the day before.
+- The step-by-step view shows "Customer cut the agent off" only when the agent was speaking; Pipecat sends an interruption at every turn start.
+
+**Checks:** `tests/test_dashboard_d70.py`, 10 tests: `/api/me` doesn't run the overview, connections are reused, paging, every filter and search, date ranges, CSV export with formula cells defused, calls per day, recording and timeline only for the owner, odd ids never reach the filesystem, retry only for failed calls. Updated tests for the paged `/api/calls`. 365 passed, 5 skipped. Every page checked in Chrome against the live data.
+
+**Not done yet:** moving the database (and the API when deployed) to Mumbai (`ap-south-1`) to cut the remaining round trips; recordings only exist for calls made on this machine (Pipecat Cloud calls would need cloud storage); escalation alerts (email or Slack); a phone-width check.
+
+## D71. The overview loads in about 0.2-0.3 s instead of 2.3 s (decided by Ronit: "work on that")
+
+**Problem:** after D70 the overview still took a few seconds. Measured: 24 queries in a row, each a round trip to Neon in Singapore (75-280 ms), 11 of them for the KPI numbers alone; each request also ended with a COMMIT; and a page load needed 9 connections at once while the pool kept 8, so one fresh connection (about 0.4 s) was opened on every load.
+
+**Changes:**
+- `web/queries.py` `overview()`: the 11 numbers in one query (a CTE of the scope's calls and their feedback, one SELECT of counts). Tests check it gives the same numbers as the old one-by-one queries.
+- `web/app.py` `in_parallel()`: the overview's 8 independent pieces (scope, numbers + calls per day, topics, issue categories, open issues, outcomes, callbacks, recent calls) run side by side, each on its own pooled connection; the calls page runs its scope and search side by side. An unknown campaign or version in the URL still means "all" (recomputed in that rare case).
+- Calls page: rows and total in one query (`COUNT(*) OVER ()`); every campaign version it needs in one query.
+- `/api/me`: one query, demo flag included.
+- `db.connect(read_only=True)`: read-only requests run without a transaction, so no COMMIT round trip.
+- Connection pool default 12 (`DB_POOL_SIZE`).
+- Dashboard: while a changed filter or date range loads, the current numbers stay on screen (faded) instead of placeholders.
+
+**Measured in Chrome (dev server):** overview API 0.21-0.30 s (was about 2.3 s), calls page about 0.19 s, `/api/me` about 0.1 s; data on screen about 1 s after the page starts loading. The remaining 0.7-0.8 s before the first API call is the dev server's 59 unbundled files and Clerk's login token; a production build should cut it, but it isn't measured yet (the `vite preview` server didn't forward API calls).
+
+**Checks:** `tests/test_speed_d71.py`, 10 tests. 375 passed, 5 skipped.
+
+**Not done yet:** a measured production build; moving the database to Mumbai (`ap-south-1`); Neon suspends an idle database after 5 minutes, so the first load after a quiet spell is slower.
+
+## D72. One company per account, with a product catalogue (decided by Ronit)
+
+**Problem:** every campaign asked for the company name and its own product facts, although a business is one company selling several products. A campaign about "post-purchase feedback" had to repeat the company and could describe only one product.
+
+**Decided by Ronit** (four questions, 2026-12-12): product facts come from **the product each customer bought** (one campaign covers all products); the agent's settings are a **company default that a campaign can override**; each call keeps a **snapshot** of what the agent was told; the Company page also holds a **support contact**.
+
+**Changes:**
+- **Storage:** `companies` (one per workspace: name, support contact, the agent's default name and settings) and `products` (per workspace: name, facts as in D67). `customers.product_id` links a customer to a product; `calls.context` keeps the snapshot. A campaign version's `agent` is now `NULL` when it uses the company's agent.
+- **A call** (`agent/call.py` `load_campaign`): the campaign version, filled in by `campaigns.effective_version` from the company (name, support contact, agent unless the campaign has its own) and the customer's product (its facts and catalogue name). A customer with no product gets no product facts. Before a workspace has a company, versions work exactly as before.
+- **The prompt** gains a "Support contact" section when one is set. The snapshot (`campaigns.call_context`) goes into the call's state, and ingestion stores it; extraction uses the company name the agent used.
+- **API:** `GET/PUT /api/company`, `POST/PUT/DELETE /api/products/{id}` (names unique per workspace, any case). A customer's product is matched to the catalogue by name, or added to it, so a CSV never fails on a new product. Saving a campaign takes the company's name; `use_company_agent` stores `agent: NULL`. A new campaign takes the company's name and agent.
+- **Existing workspaces** (`db.seed_company`, runs once on first use): the company comes from the oldest campaign's latest version, and the catalogue from the customers' product names (matched without case).
+- **Dashboard:** a **Company** page under Setup (company, support contact, the agent's defaults, products with their facts). The campaign editor loses the company name and the Product tab; its Agent tab says "Use the company's agent" or sets its own. The customer form picks a product from the catalogue or adds one. The call page shows "What the agent was told". The new-campaign form asks for a company name only before a company exists.
+
+**Your data (after a backup of campaigns, versions and customers):**
+- Company "Acme" with Kabir's current settings, from the Acme campaign.
+- Six products from the customers' product names; "lengenga" (a typo) merged into "lehenga". The PowerBlend 600 blender got the Acme campaign's facts and lehenga got the lehenga campaign's.
+- Acme campaign v4 and lehenga campaign v3: no product facts of their own, using the company's agent. Earlier versions and their calls are unchanged.
+- The lehenga campaign said "Mahawar" as its company; it now uses "Acme", as one account is one company. Its past calls keep their records.
+
+**Checks:** `tests/test_company_d72.py`, 15 tests. 390 passed, 5 skipped. Dashboard type-checks.
+
+**Not done yet:** editing a customer's product from the customers list (set when the customer is added or imported); more than one company per account.
+
+## D73. Dark mode for the dashboard (decided by Ronit: "Yes, add it")
+
+**Problem:** the dashboard was light only. The stylesheet had the template's grey dark colours and `next-themes` was installed, but nothing switched them on.
+
+**Decided by Ronit:** a Light / Dark / Match-my-computer switch next to the account button, with warm dark colours like the sign-in page (proposed by Claude, accepted with "Yes, add it").
+
+**Changes:**
+- `src/lib/theme.tsx` keeps the `dark` class on `<html>` in step with the choice, and a few lines in `index.html` set it before the page draws. The default is the computer's setting; a choice is kept in this browser (`localStorage` key `charcha-theme`). (First built on `next-themes`, which renders a `<script>` inside React; React 19 logs that as an error, so D74 replaced it with this small provider.)
+- `components/theme-switch.tsx`: three icon buttons (sun, moon, monitor). They sit above the account row in the sidebar, and beside the account button in the narrow-screen header.
+- `index.css` `.dark`: warm browns (`#1c1a19` background, `#f2efe9` text, `#242220` cards). Sentiment colours are a little lighter so they read on dark cards. Neutral is dark (`#5a5650`) so the light text on the sentiment bar stays legible.
+- The Clerk account menu takes the page's colours, so it follows the theme too. The logo's orange square uses `--brand`.
+- The sign-in page stays dark brown in both themes, as before.
+
+**Checks:** the dashboard type-checks. Checked in Chrome: in dark, Overview, Calls, a call, Escalations, Company, a campaign, Customers, Test call and the account menu; in light, Overview and a call. The choice survives a reload. No console errors.
+
+**Not done yet:** the narrow-screen header has not been checked by eye.
+
+## D74. Calls from the dashboard through each business's own Plivo number (decided by Ronit)
+
+**Problem:** to deploy, real customers must be called from a real number. Charcha shouldn't own numbers or pay for calls, and Indian numbers need the business's own KYC.
+
+**Decided by Ronit** (four questions, 2026-12-16):
+
+| Question | Options | Chosen |
+|---|---|---|
+| What a business gives Charcha | A Plivo sub-account's login · the main account's · either | **Sub-account** |
+| Where the voice agent runs | A server in Mumbai · Cloud Run in Mumbai · Pipecat Cloud's Mumbai region | **Server in Mumbai** (phase 2) |
+| How calls start | A Call button first · campaign launch · both | **Call button first** |
+| A customer calling back | Outbound only · the agent answers | **Outbound only** |
+
+**Why Mumbai:** Plivo's docs say Indian calls' voice traffic must be "anchored on servers located in India" (stated for SIP; not stated either way for audio streaming). It is also nearer Sarvam.
+
+**How it's built (phase 1):**
+- **`telephony/`**, used by both the dashboard API and the voice server, with no Pipecat or FastAPI imports:
+  - **`vault.py`:** `PHONE_SECRETS_KEY` (32 random bytes, base64, set on both servers) gives two keys. One encrypts the Plivo Auth Token in the database (AES-GCM). The other signs the call links: each names the workspace, the customer and the attempt, is for one purpose (answer and stream, or hang-up), and expires.
+  - **`plivo.py`:** Plivo's REST API with the standard library only. It checks the login and the number, places a call, builds the Stream XML (two-way 8 kHz mu-law), and checks Plivo's request signature (V3, as in Plivo's own SDK). Hang-up causes are given in plain words (busy, no answer, declined, number not in service).
+- **Storage:** `phone_accounts` (one per workspace: sub-account Auth ID, encrypted token, number) and `dial_attempts` (each ring from the dashboard: dialing, ringing, answered, ended or failed, with the reason). An attempt with no news for 20 minutes shows as "unknown" instead of ringing forever.
+- **Dashboard API:**
+  - `GET/PUT/DELETE /api/phone`. Saving checks the login and that the number is on that sub-account with Plivo first. A main account's Auth ID (starting `MA`) is refused, with the steps for a sub-account. The token is never sent back; leaving it empty keeps the saved one.
+  - `POST /api/customers/{id}/call`. It refuses customers without consent or a `+<country>` number, a workspace with no number, an unset server, or a voice server that doesn't answer its health check. It refuses a second call while one is ringing. Otherwise it asks Plivo to ring the customer from the business's number. Plivo's refusals are explained and recorded on the attempt.
+  - `GET /api/customers` adds the number and each customer's last attempt.
+- **Voice server (`agent/phone.py`):**
+  - `POST /plivo/answer/<link>`: checks the link and Plivo's signature with that business's token, marks the attempt answered, and answers with Stream XML to `/ws/<link>`.
+  - `POST /plivo/hangup/<link>`: records how the call ended.
+  - `/ws/<link>`: opens once. It checks consent again and that the customer belongs to that workspace, then builds Pipecat's Plivo serializer with the business's login, so the agent hangs up through their account, and runs the usual agent (channel `plivo`).
+  - D52's Twilio and Telnyx terminal calls still work. The server starts if either way is set up.
+- **Dashboard:**
+  - A **Phone number** card on the Company page, with the Plivo setup steps (India data region, KYC, landline-style number, sub-account), the form, Change and Disconnect.
+  - A **Call** button per consented customer on the Customers page. Below it is the last call's status, refreshed every 3 s while one rings or is under way.
+- **Agent:** a new rule, "Never offer or advertise other products, discounts or deals." That keeps it a service call, which Plivo's India rules allow on a landline-style number. (Default chosen by Claude; the prompt stays under D61's 6,000 characters.)
+- **Also:**
+  - The deployed API's CORS now allows PATCH and DELETE. Consent changes and product deletes (D72) would otherwise have failed from the deployed dashboard.
+  - `cryptography` is a declared dependency.
+  - Both Docker images copy `telephony/`.
+  - The dark-mode theme no longer uses `next-themes` (see D73).
+
+**Checks:** `tests/test_plivo_d74.py`, 26 tests (Plivo and the pipeline faked):
+- encryption and the signed links;
+- the signature algorithm against a hand-built string;
+- saving a number;
+- placing calls and every refusal;
+- one workspace not reaching another's customers or number;
+- the voice server's answer, hang-up and one-time stream.
+
+416 passed, 5 skipped. The dashboard type-checks.
+
+**Not done yet:**
+- **A real call.** It needs a Plivo India account with KYC, a number on a sub-account, `PHONE_SECRETS_KEY`, and ngrok with `PHONE_PUBLIC_HOST`. That call will confirm two things the docs leave open: that Plivo signs callbacks for sub-account calls with the sub-account's token, and the exact hang-up fields.
+- Checked in Chrome: the Phone number card (the server-setup message, the setup steps, the form) and the Customers page without a number (a link to connect one, no Call column). The console is clean. Not seen: the Call column with a connected number, which needs a real Plivo login.
+- Phase 2: the voice server on a Mumbai server with HTTPS, and browser test calls without Pipecat Cloud.
+
+## D75. The voice server on a Mumbai VM, browser test calls through Daily, the database in Mumbai (decided by Ronit)
+
+**Problem:** phase 2 of D74, deploying it. Plivo needs an HTTPS address for its callbacks and the call audio, Indian calls' voice traffic should stay on servers in India, and the deployed dashboard's Test call page had nothing to call (D51 assumed Pipecat Cloud, never set up).
+
+**Decided by Ronit** (four questions, 2026-12-16):
+
+| Question | Options | Chosen |
+|---|---|---|
+| Which cloud runs the Mumbai server | Google Cloud (Compute Engine) · AWS Lightsail · any VPS | **Google Cloud**, same project and bill as the API and dashboard |
+| How Test call works once deployed | Daily rooms from the server · Pipecat Cloud (D51) · direct WebRTC · phone calls only | **Daily rooms from the server** |
+| The voice server's HTTPS address | A subdomain of a domain you own · a free sslip.io name | **A domain you own** |
+| The database (Neon, in Singapore) | Move it to Mumbai · keep Singapore | **Move it to Mumbai** |
+
+**How it's built:**
+- **Voice server image (`Dockerfile.voice`):** `agent/phone.py` with the main dependencies (no dev group), only the modules it imports, running as a non-root user. It listens on `PHONE_BIND` (127.0.0.1 by default; 0.0.0.0 in the image, where only Caddy can reach it). No `.env`, no databases, no recordings in the image.
+- **On the VM (`deploy/voice/`):**
+  - `compose.yaml`: the voice container, and Caddy, which alone publishes ports 80 and 443. Call files (and audio, D63) are kept on a volume; logs are capped.
+  - `Caddyfile`: Caddy gets and renews the certificate for `VOICE_HOST` and proxies HTTPS and the audio WebSockets to the voice container. Request bodies are capped at 64 KB.
+  - `startup.sh`, run at every boot and every deploy: installs Docker once; writes the settings root-only from Secret Manager, through the VM's own service account (no keys or gcloud on the VM); writes the compose files from the VM's metadata; pulls the image and restarts.
+- **`deploy/voice.sh`, run from the Mac (safe to re-run):** enables the APIs; stores the settings in Secret Manager; creates a service account that can read only those secrets and pull the image; builds the image with Cloud Build; creates a fixed IP and a firewall rule for 80/443 only; creates the VM (Ubuntu 24.04) or updates it in place; waits for `https://VOICE_HOST/healthz`, or prints the DNS record to add.
+- **Secrets:** three in Secret Manager. `feedback-voice-env` holds the agent's keys, from `.env.voice` (`deploy/voice.env.example` lists them). `feedback-database-url` and `feedback-phone-key` are shared with the API. A different `PHONE_SECRETS_KEY` from the stored one is refused, since it would disconnect every business's Plivo number. `deploy/cloudrun.sh` now also gives the API `PHONE_SECRETS_KEY` and, with `VOICE_HOST`, `PHONE_PUBLIC_HOST`.
+- **Browser test calls through Daily:**
+  - The dashboard API (`web/talk.py`, new mode `server`) signs a one-time request naming the customer and workspace (60 s, `PHONE_SECRETS_KEY`) and posts it to the voice server's `/talk/start/<link>`.
+  - The voice server checks the customer's consent and workspace again, creates a private Daily room (`telephony/daily.py`) with two tokens, one for the browser and one for the agent, starts the agent in it (`channel=daily`), and answers with the room and the browser's token. `DAILY_API_KEY` lives only on the voice server.
+  - The room and tokens end after 12 minutes. If the browser hasn't joined after 90 s, the agent leaves.
+  - Locally nothing changes: `python -m web` still uses the bot on this Mac (`LOCAL_BOT_URL` comes first), and Pipecat Cloud (D51) still works if its key is set.
+- **At most `MAX_CALLS` calls at once** (default 3, phone and browser together). Above it, a new browser call is refused with "already on N calls". Plivo calls aren't refused: the customer has already answered.
+- **Moving the database (`db/move_postgres.py`):**
+  - It backs up the old database with `pg_dump` to `data/backups/`, readable only by you, with a new file every time. Git, Docker and Cloud Build ignore that folder.
+  - It restores into the new database in one transaction and checks every table's row count.
+  - It refuses a new database that already has rows, unless `--replace` is given. The app adds its demo customers the first time it connects to a database.
+  - The old database is only read. The URLs reach `pg_dump` through environment variables, never the command line, and Neon's pooled host is swapped for the direct one.
+
+**Defaults chosen by Claude:**
+- VM `e2-standard-2` (2 vCPUs, 8 GB, about twice the price of `e2-medium`, which suits 1-2 calls), 30 GB disk, Ubuntu 24.04, zone `asia-south1-a`.
+- `MAX_CALLS=3`; Caddy 2.10; Cloud Build on an 8-CPU builder.
+- No Daily region is forced: Daily picks the nearest.
+
+**Checks:**
+- `tests/test_voice_deploy_d75.py`, 24 tests (Daily and the pipeline faked):
+  - Daily rooms are private and close themselves; Daily's refusals are in plain words;
+  - the API signs a one-time request for the customer and workspace, and the voice server's refusals reach the page;
+  - the voice server refuses bad or reused links, another workspace's customer, a customer without consent, a missing `DAILY_API_KEY` and a full server, before creating any room;
+  - the agent joins as the room's owner, counts as one call, and leaves if nobody joins;
+  - the image copies only what it runs; only Caddy publishes ports; `.env.*` and `data/backups/` are kept out of git, images and uploads; the deploy scripts parse; the VM's settings file keeps values as they are;
+  - the database move copies every row, refuses a database with rows, and keeps the backup private. That test ran against a throwaway Postgres 18.
+- 439 tests pass, 6 skipped.
+- **The image was built and run on this Mac**, behind Caddy with a local certificate and made-up keys:
+  - the speech stack, Daily, Silero and Smart Turn load;
+  - `/healthz` answered through HTTPS; a bad call link got 403; `/docs` was 404; plain HTTP redirected to HTTPS;
+  - a WebSocket to `/ws/` reached the voice server through Caddy, and the made-up token was refused;
+  - Docker marked the container healthy; only Caddy's ports were published.
+- Ubuntu 24.04 offers `docker.io` 29.1 and `docker-compose-v2` 2.40, which `startup.sh` installs.
+- The dashboard type-checks.
+
+**Found, not caused by this:** `tests/test_postgres_d45.py::test_every_dashboard_query_matches_sqlite` fails on Postgres, and already did at v1.6. On a fresh Postgres, the demo calls, customers and tickets get no campaign, while SQLite fills it in. It doesn't touch the move, which copies rows as they are.
+
+**Not done yet (needs your accounts):**
+1. A domain and its DNS: `voice.<your domain>` pointing at the VM's IP, which the first run of `deploy/voice.sh` prints.
+2. A Daily account and its API key, in `.env.voice`.
+3. The new Neon project in AWS Mumbai (`ap-south-1`); its URL in `.env` as `NEW_DATABASE_URL`. Then `uv run python -m db.move_postgres --dry-run`, then without `--dry-run`, then `DATABASE_URL` switched.
+4. `deploy/voice.sh`, then `deploy/cloudrun.sh` with `VOICE_HOST`, then `deploy/firebase.sh`. None has been run: they create billed resources in your Google Cloud project.
+5. A real Plivo call and a real browser test call on the deployed setup (D74's open questions too).
+
+**Tradeoffs / to validate:**
+- A deploy restarts the voice container: a call in progress at that moment is cut off. Deploy when no calls are running.
+- Call audio (D63) is kept on the VM's disk, which nothing cleans up yet. Set `RECORD_AUDIO=0` in `.env.voice` to stop saving it.
+- `MAX_CALLS=3` on `e2-standard-2` is a guess; check CPU during real calls.
+- The Pipecat Cloud path (D45, D51: `Dockerfile`, `pcc-deploy.toml`, `PIPECAT_PUBLIC_KEY`) is still in the code but no longer the plan. It can be removed later.
+- The voice server's database queries still run on its event loop, as before. With the database in Mumbai they're short, but many at once could delay other calls' audio a little.
